@@ -1,0 +1,8 @@
+# Generated build/install files; never commit installed user config/logs.
+sensor-service/target/
+sensor-service/EmojiPadSensorService.exe
+sensor-service/EmojiPadRustSensorService.exe
+installer/payload/
+installer/output/
+*.log
+*.previous
