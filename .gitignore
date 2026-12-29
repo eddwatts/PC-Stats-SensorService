@@ -6,3 +6,4 @@ installer/payload/
 installer/output/
 *.log
 *.previous
+sensor-service/PCStatsSensorService.exe

@@ -1,50 +1,26 @@
-# PC Stats Sensor Service — shared Windows telemetry service
+# PC Stats Sensor Service — shared Windows telemetry
+Version **0.3.10**. Canonical source for EmojiPad, PC Stats Display and PC Mini IPMI.
 
-Version **0.3.9**, based on the shared 0.3.8 standalone service source.
-New defaults: one-second telemetry, Below Normal CPU priority and EcoQoS.
-No firmware, USB ID, service name or protocol changes.
-This is the canonical source for EmojiPad,
-[PC Stats Display](https://github.com/eddwatts/PC-Stats-Display) and
-[PC Mini IPMI](https://github.com/eddwatts/PC-Mini-IPMI). All use one existing
-Windows service named `EmojiPadSensorService`. Do not copy the Rust source into
-consumer repositories. This source checkout does not contain a precompiled installer.
+The Windows service and executable are **PCStatsSensorService** /
+**PCStatsSensorService.exe**. Existing HID/pipe protocols and the legacy
+registry keys under EmojiPadSensorService are retained for compatibility,
+including Mini IPMI USB enrolment. The v0.3.10 Rust sources are unchanged
+from the saved standalone release; installer integration is the change.
 
-Build on Windows 10/11 x64 with Rust MSVC, Visual Studio C++ Build Tools,
-Inno Setup 6.3+ or 7, and PowerShell:
-
+Build on Windows x64 with Rust MSVC, Visual Studio C++ Build Tools, Inno Setup
+6.3+ or 7:
 ```powershell
 .\installer\Build-Installer.ps1
 ```
+The standalone installer is also bundled into full EmojiPad Setup, keeping
+one independently installed service. Uninstalling EmojiPad does not remove
+the shared service. PC Stats Display and Mini IPMI use the standalone release.
+Do not manually install two telemetry providers.
 
-Expected output: `installer/output/PC-Stats-SensorService-Setup-0.3.9-win-x64.exe`.
+- [Release workflow](RELEASING.md)
+- [Legacy migration, rollback and tests](installer/MIGRATION.md)
+- [Service documentation](sensor-service/README.md)
+- [Third-party notices](installer/THIRD_PARTY.md)
 
-This uses the existing **EmojiPadSensorService** Windows service name. If a
-full EmojiPad installation manages that service, do not attempt to install
-another copy; the installer preflight is designed to reject takeover.
-
-See [the service README](sensor-service/README.md) for configuration,
-upgrade notes and an Intel/AMD measurement command.
-
-This source has not been compiled into an installer in the preparation
-environment. Test installation, upgrade, restart, rollback, and uninstall
-before distributing a binary to other people. Optional PawnIO driver support
-is opt-in; third-party binaries retain their own licences.
-
-
-## Shared development workflow
-
-Use a single local checkout named `PC-Stats-SensorService` alongside your other
-projects. Publish a tested version with a tag such as `sensor-v0.3.9`.
-The EmojiPad installer builds the service from that pinned tag (or an explicit
-clean local checkout at the same tag). PC Stats Display and PC Mini IPMI users
-download the standalone installer from this repository's Releases.
-
-The installer build derives its version from Cargo.toml. Update the package
-version in Cargo.toml and regenerate Cargo.lock before a new tag. 
-The GitHub workflow builds/tests on Windows and uploads the installer plus
-SHA-256 to Actions artifacts. It does not automatically publish; test the
-installer on Windows and create/publish the release manually.
-
-See [RELEASING.md](RELEASING.md) for the initial GitHub setup and release process.
-The existing installer ownership and rollback safeguards are unchanged.
-Installing the standalone package over an EmojiPad-managed service is refused.
+Windows installer builds and migration are not tested in the Linux preparation
+environment. Do not publish unverified binaries.

@@ -1,7 +1,6 @@
 use crate::{math::{rate,Stats}, sensor::{CpuSensor,Mode}, nvml::{Nvml,Device}};
 use std::{collections::{BTreeMap, HashMap}, ffi::c_void, io, mem, ptr, slice, thread, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 type Handle = *mut c_void;
-
 // Win32 SDK values. Selecting only EXECUTION_SPEED leaves timer-resolution
 // handling, memory/I/O priority and CPU affinity unchanged.
 const NORMAL_PRIORITY_CLASS:u32=0x0000_0020;
@@ -24,6 +23,7 @@ fn efficiency_policy(enabled:bool)->(u32,ProcessPowerThrottlingState){
         version:PROCESS_POWER_THROTTLING_CURRENT_VERSION,control_mask:mask,state_mask:mask,
     })
 }
+
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -441,7 +441,7 @@ pub fn run()->Result<(),String>{
             "--summary-every"=>summary_every=args.next().ok_or("Missing summary sample count")?.parse().map_err(|_|"Invalid summary count")?,
             "--simulate-pawnio-loss-after"=>simulate=args.next().ok_or("Missing simulated loss sample")?.parse().map_err(|_|"Invalid simulated loss count")?,
             "--help"|"-h"=>{
-                println!("EmojiPad Sensor Service v{}\n  --cpu-mode auto|native|acpi|pawnio (default auto)\n  --native-only | --driver-free | --pawnio (aliases)\n  --acpi-compare | --acpi-zone EXACT_INSTANCE_NAME\n  --nvml | --nvml-compare | --no-gpu\n  --samples 30 (0=continuous) | --interval-ms 2000\n  --retry-seconds 30 | --rescan-seconds 60 | --summary-every 60\n  --simulate-pawnio-loss-after N (probe-only test; never stops the driver)",env!("CARGO_PKG_VERSION"));
+                println!("PC Stats Sensor Service v{}\n  --cpu-mode auto|native|acpi|pawnio (default auto)\n  --native-only | --driver-free | --pawnio (aliases)\n  --acpi-compare | --acpi-zone EXACT_INSTANCE_NAME\n  --nvml | --nvml-compare | --no-gpu\n  --samples 30 (0=continuous) | --interval-ms 2000\n  --retry-seconds 30 | --rescan-seconds 60 | --summary-every 60\n  --simulate-pawnio-loss-after N (probe-only test; never stops the driver)",env!("CARGO_PKG_VERSION"));
                 return Ok(())
             },
             _=>return Err(format!("Unknown option {a}; use --help")),
@@ -455,7 +455,7 @@ pub fn run()->Result<(),String>{
     if simulate!=0 && !mode.allows_pawnio(){return Err("Simulated loss requires auto or pawnio mode".into());}
     if !gpu_on && nvml_on{return Err("NVML requires GPU discovery".into());}
     let (vendor,name,family,package)=cpu_identity();
-    println!("EmojiPad Rust Telemetry Probe v{} (x64)\nCPU: {name} | {vendor} family 0x{family:X}",env!("CARGO_PKG_VERSION"));
+    println!("PC Stats Rust Telemetry Probe v{} (x64)\nCPU: {name} | {vendor} family 0x{family:X}",env!("CARGO_PKG_VERSION"));
     println!("CPU mode: {mode:?} | retry {retry}s | GPU rescan {rescan}s | no driver installed/modified");
     if let Some(z)=&zone{println!("ACPI user-selected zone: {z} (not independently verified by probe)");}
     else{println!("ACPI zones are diagnostics only unless explicitly selected after validation.");}

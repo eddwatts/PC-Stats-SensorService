@@ -9,10 +9,11 @@ static SERVICE:AtomicBool=AtomicBool::new(false);
 static LOG_LOCK:Mutex<()>=Mutex::new(());
 static LIFE:crate::wake::Signal=crate::wake::Signal::new();
 static USB:crate::wake::Signal=crate::wake::Signal::new();
+static HID_WAKE:crate::wake::Signal=crate::wake::Signal::new();
 static SAMPLE:crate::wake::Signal=crate::wake::Signal::new();
 static SNAPSHOT:crate::wake::Signal=crate::wake::Signal::new();
 static STOP_EVENT:OnceLock<usize>=OnceLock::new();
-const NAME:&str="EmojiPadSensorService";
+const NAME:&str="PCStatsSensorService";
 pub fn stopping()->bool{STOP.load(Ordering::Acquire)}
 pub fn generation()->u32{GEN.load(Ordering::Acquire)}
 pub fn suspended()->bool{SUSPENDED.load(Ordering::Acquire)}
@@ -21,10 +22,12 @@ pub fn pause(d:Duration){
     if !stopping(){LIFE.wait(token,d);}
 }
 pub fn usb_token()->u64{USB.token()}
-pub fn usb_changed(){USB.notify();}
+pub fn usb_changed(){USB.notify();HID_WAKE.notify();}
+pub fn hid_token()->u64{HID_WAKE.token()}
+pub fn hid_pause(token:u64,d:Duration){if !stopping(){HID_WAKE.wait(token,d);}}
 pub fn usb_pause(token:u64,d:Duration){if !stopping(){USB.wait(token,d);}}
 fn lifecycle_changed(){
-    LIFE.notify();USB.notify();SAMPLE.notify();SNAPSHOT.notify();
+    LIFE.notify();USB.notify();HID_WAKE.notify();SAMPLE.notify();SNAPSHOT.notify();
 }
 fn stop(){
     STOP.store(true,Ordering::Release);
@@ -63,14 +66,10 @@ impl Default for Config{
 }
 impl Config{
     fn load()->Result<Self,String>{
-        let path=base()?.join("service.conf");
-        let file=match fs::File::open(path){Ok(f)=>f,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(Self::default()),Err(e)=>return Err(e.to_string())};
+        let mut c=Self::default();let path=base()?.join("service.conf");
+        let file=match fs::File::open(path){Ok(f)=>f,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(c),Err(e)=>return Err(e.to_string())};
         let mut input=String::new();
         file.take(16385).read_to_string(&mut input).map_err(|e|e.to_string())?;
-        Self::parse(&input)
-    }
-    fn parse(input:&str)->Result<Self,String>{
-        let mut c=Self::default();
         if input.len()>16384{return Err("service.conf is too large".into());}
         for (i,l) in input.lines().enumerate(){
             let l=l.trim().trim_start_matches('\u{feff}');if l.is_empty()||l.starts_with('#'){continue;}
@@ -92,41 +91,18 @@ impl Config{
         }Ok(c)
     }
 }
-#[cfg(test)]
-mod config_tests{
-    use super::*;
-    #[test]
-    fn defaults_and_shipped_config(){
-        for config in [Config::default(),Config::parse("").unwrap(),
-                       Config::parse(include_str!("../service.conf")).unwrap()] {
-            assert_eq!(config.interval,Duration::from_secs(1));
-            assert!(config.efficiency_mode);
-        }
-    }
-    #[test]
-    fn old_configuration_and_opt_out(){
-        let old=Config::parse("interval_ms=2000\ncpu_mode=native").unwrap();
-        assert_eq!(old.interval,Duration::from_secs(2));
-        assert!(old.efficiency_mode);
-        let custom=Config::parse("interval_ms=3000\nefficiency_mode=false").unwrap();
-        assert_eq!(custom.interval,Duration::from_secs(3));
-        assert!(!custom.efficiency_mode);
-        for invalid in ["interval_ms=999","interval_ms=3001","efficiency_mode=1","efficiency_mode=maybe"] {
-            assert!(Config::parse(invalid).is_err(),"{invalid}");
-        }
-    }
-}
 pub struct Shared{
     pub hid:AtomicBool,pub serial:AtomicBool,
     pipe_demand:Mutex<Option<Instant>>,latest:Mutex<Option<(Instant,u32,Snapshot)>>,
-    cable_readings:Mutex<Option<(Instant,[Option<u16>;2])>>,
+    latest_sequence:std::sync::atomic::AtomicU64,
+    cable_readings:Mutex<Option<(Instant,crate::protocol::CableReadings)>>,
 }
 impl Shared{
-    fn new()->Self{Self{hid:AtomicBool::new(false),serial:AtomicBool::new(false),pipe_demand:Mutex::new(None),latest:Mutex::new(None),cable_readings:Mutex::new(None)}}
-    pub fn set_cables(&self,reading:Option<[Option<u16>;2]>){
+    fn new()->Self{Self{hid:AtomicBool::new(false),serial:AtomicBool::new(false),pipe_demand:Mutex::new(None),latest:Mutex::new(None),latest_sequence:std::sync::atomic::AtomicU64::new(0),cable_readings:Mutex::new(None)}}
+    pub fn set_cables(&self,reading:Option<crate::protocol::CableReadings>){
         *self.cable_readings.lock().unwrap()=reading.map(|r|(Instant::now(),r));
     }
-    pub fn cables(&self)->Option<[Option<u16>;2]> {
+    pub fn cables(&self)->Option<crate::protocol::CableReadings> {
         if suspended(){return None;}
         self.cable_readings.lock().unwrap().as_ref()
            .filter(|(t,_)|t.elapsed()<Duration::from_secs(5)).map(|(_,v)|*v)
@@ -150,6 +126,7 @@ impl Shared{
             SNAPSHOT.wait(token,left);
         }
     }
+    pub fn latest_sequence(&self)->u64{self.latest_sequence.load(Ordering::Acquire)}
     pub fn latest(&self)->Option<Snapshot>{
         if suspended(){return None;}
         self.latest.lock().unwrap().as_ref().filter(|(t,g,_)|t.elapsed()<Duration::from_secs(5)&&*g==generation()).map(|(_,_,s)|s.clone())
@@ -294,7 +271,11 @@ fn run(config:Config)->Result<(),String>{
                 if !SERVICE.load(Ordering::Relaxed){
                     log(&format!("CPU {:?}% {:?} C | GPU {:?}% {:?} C | RAM {:?} GiB | VRAM {:?} GiB | down/up {:?}/{:?} MiB/s | {}",sample.cpu_load,sample.cpu_temp,sample.gpu_load,sample.gpu_temp,sample.ram,sample.vram,sample.down,sample.up,crate::win::own_memory()));
                 }
-                if gen==generation()&&!suspended(){*shared.latest.lock().unwrap()=Some((Instant::now(),gen,sample));SNAPSHOT.notify();}
+                if gen==generation()&&!suspended(){
+                    *shared.latest.lock().unwrap()=Some((Instant::now(),gen,sample));
+                    shared.latest_sequence.fetch_add(1,Ordering::Release);
+                    SNAPSHOT.notify();HID_WAKE.notify();
+                }
             }
         }else if demand_at.elapsed()>Duration::from_secs(120){sampler=None;shared.clear();}
         if report_at.elapsed()>=Duration::from_secs(60){

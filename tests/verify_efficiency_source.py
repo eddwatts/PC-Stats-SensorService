@@ -30,8 +30,11 @@ assert "request unavailable: {err}; continuing" in win
 assert "SetProcessAffinityMask" not in win and "SetThreadAffinityMask" not in win
 assert ".filter(|(t,_)|t.elapsed()<Duration::from_secs(5))" in runtime
 assert "if shared.demanded(){config.interval}else{Duration::from_secs(10)}" in runtime
-assert "Get-CpuConfig $sourceConfig" in read("installer/Manage-Install.ps1")
+assert "Same-File $sourceConfig $newConfig" in read("installer/Manage-Install.ps1")
 assert "Check-Existing $old" in read("installer/Manage-Install.ps1")
+assert 'const NAME:&str="PCStatsSensorService";' in runtime
+assert r"SOFTWARE\EmojiPadSensorService\MiniIPMI" in read(svc+"src/usb.rs")
+assert r"SOFTWARE\EmojiPadSensorService\Runtime" in read(svc+"src/usb.rs")
 manifest=tomllib.loads(read(svc+"Cargo.toml"))
 version=manifest["package"]["version"]
 assert re.fullmatch(r"\d+\.\d+\.\d+",version) and not manifest.get("dependencies")

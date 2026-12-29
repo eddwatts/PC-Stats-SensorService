@@ -1,219 +1,289 @@
-# LocalSystem Rust service installation, upgrade and rollback. Run ONLY from elevated, trusted Setup.
+# Shared service lifecycle. Only elevated trusted setup may invoke this script.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory=$true)][ValidateSet('Preflight','Install','UninstallPreflight','Uninstall')][string]$Mode,
-    [ValidateSet('auto','native')][string]$CpuMode='auto'
+    [ValidateSet('auto','native')][string]$CpuMode='auto',
+    [string]$TargetVersion='0.3.10',
+    [switch]$AllowLegacyMigration
 )
 $ErrorActionPreference='Stop'
 try {
-    # Print architecture before the guard, even if Setup launched the wrong host.
-    Write-Output ('PC Stats helper: Mode={0}; Process64Bit={1}; OS64Bit={2}; PSVersion={3}; PSHome={4}' -f $Mode,[Environment]::Is64BitProcess,[Environment]::Is64BitOperatingSystem,$PSVersionTable.PSVersion,$PSHOME)
-$principal=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
-if(-not [Environment]::Is64BitProcess -or -not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){
-    throw '64-bit administrator required.'
-}
-$name='EmojiPadSensorService'
-$root=Join-Path $env:ProgramFiles 'PC Stats Sensor Service'
-$slots=Join-Path $root 'ServiceSlots'
-$legacyRust=Join-Path $env:ProgramFiles 'EmojiPadRustSensorService'
-$exeName='EmojiPadSensorService.exe'
-$legacyExeName='EmojiPadRustSensorService.exe'
-$a=Join-Path $slots 'A'
-$b=Join-Path $slots 'B'
-function CommandLine([string]$dir,[string]$exe=$exeName){ '"'+(Join-Path $dir $exe)+'" --service' }
-$slotA=@((CommandLine $a),(CommandLine $a $legacyExeName))
-$slotB=@((CommandLine $b),(CommandLine $b $legacyExeName))
-$owned=$slotA+$slotB
-$standalone=@()  # Do not adopt existing EmojiPad or developer-managed services.
-$known=$owned
-function Service { Get-CimInstance -ClassName Win32_Service -Filter "Name='$name'" }
-function Ordinary([string]$path) {
-    # Refuse links/junctions and any non-directory ancestor from Program Files down.
-    if (Test-Path -LiteralPath $path) {
-        $item=Get-Item -LiteralPath $path -Force
-        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Refusing reparse point: $path" }
-    }
-}
-function Check-Tree([string]$dir) {
-    Ordinary $dir
-    if (Test-Path -LiteralPath $dir) {
-        foreach($item in (Get-ChildItem -LiteralPath $dir -Force)){
-            Ordinary $item.FullName
-            if ($item.PSIsContainer) { Check-Tree $item.FullName }
-        }
-    }
-}
-function Check-Processes($old) {
-    $console=@(Get-Process -Name EmojiPadRustSensorService,EmojiPadSensorService -ErrorAction SilentlyContinue | Where-Object { -not $old -or $_.Id -ne $old.ProcessId })
-    if ($console.Count) { throw 'Close the standalone service console test before continuing.' }
-}
-function Check-Existing($old) {
-    if ($old) {
-        if ($old.PathName -notin $known) {throw "Existing $name is managed by another installation (e.g. EmojiPad). It is already the shared service; no changes made: $($old.PathName)"}
-        if ($old.StartName -notin @('LocalSystem','NT AUTHORITY\SYSTEM')) {throw 'Custom service account: migrate manually.'}
-        if ($old.State -notin @('Running','Stopped')) {throw 'Service busy. Retry when Running or Stopped.'}
-    }
-}
-function Stop-Current {
-    $svc=Get-Service -Name $name -ErrorAction SilentlyContinue
-    if ($svc -and $svc.Status -ne 'Stopped') {
-        Stop-Service -Name $name -ErrorAction Stop
-        $svc.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(30))
-    }
-}
-function Start-Current {
-    Start-Service -Name $name -ErrorAction Stop
-    (Get-Service -Name $name).WaitForStatus('Running',[TimeSpan]::FromSeconds(25))
-    Start-Sleep -Seconds 2
-    if ((Get-Service -Name $name).Status -ne 'Running') {throw 'Service exited after startup.'}
-}
-function Change-ServicePath([string]$path,[string]$startMode) {
-    $args=@{PathName=$path}
-    if($startMode){$args.StartMode=$startMode}
-    $r=Invoke-CimMethod -InputObject (Service) -MethodName Change -Arguments $args
-    if($r.ReturnValue -ne 0){throw "Win32_Service.Change failed: $($r.ReturnValue)"}
-}
-function Remove-OwnedRegistration {
-    $s=Service
-    if ($s -and $s.PathName -in $owned) {
-        Stop-Current
-        $r=Invoke-CimMethod -InputObject (Service) -MethodName Delete
-        if($r.ReturnValue -ne 0){throw "Service deletion failed: $($r.ReturnValue)"}
-    }
-}
-function Get-CpuConfig([string]$from) {
-    Ordinary $from
-    if ((Get-Item -LiteralPath $from).Length -gt 16384) {throw 'Service configuration too large.'}
-    $raw=[IO.File]::ReadAllText($from)
-    # Preserve all other config lines, remove existing active cpu_mode assignments.
-    $lines=@($raw -split '\r?\n' | Where-Object { $_ -notmatch '^\s*cpu_mode\s*=' })
-    $text=($lines -join "`r`n").TrimEnd()+"`r`ncpu_mode=$CpuMode`r`n"
-    return $text
-}
-function Write-CpuConfig([string]$from,[string]$to) {
-    Ordinary $to
-    [IO.File]::WriteAllText($to,(Get-CpuConfig $from),[Text.UTF8Encoding]::new($false))
-}
-function Same-File([string]$one,[string]$two){
-    Ordinary $one; Ordinary $two
-    if(-not (Test-Path -LiteralPath $one -PathType Leaf) -or -not (Test-Path -LiteralPath $two -PathType Leaf)){return $false}
-    return (Get-FileHash -LiteralPath $one -Algorithm SHA256).Hash -eq (Get-FileHash -LiteralPath $two -Algorithm SHA256).Hash
-}
-    Check-Tree $root; Ordinary $slots
-    Check-Tree $a; Check-Tree $b
-    Ordinary $legacyRust
-    $old=Service
-    Check-Processes $old
-    if($Mode -in @('UninstallPreflight','Uninstall')){
-        if($old -and $old.PathName -notin $owned -and $old.PathName.IndexOf($slots,[StringComparison]::OrdinalIgnoreCase) -ge 0){throw 'Unexpected service command line refers to a managed slot; refusing removal.'}
-        if($Mode -eq 'UninstallPreflight'){Write-Output 'Uninstall preflight passed.';exit 0}
-        # Never interfere with a standalone/legacy replacement or a custom service.
-        Remove-OwnedRegistration
-        foreach($slot in @($a,$b)){
-            foreach($file in @($exeName,$legacyExeName,'modules\AMDFamily17.bin','modules\IntelMSR.bin')){
-                $path=Join-Path $slot $file
-                if(Test-Path -LiteralPath $path -PathType Leaf){Remove-Item -LiteralPath $path -Force}
+    $principal=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+    if(-not [Environment]::Is64BitProcess -or -not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw '64-bit administrator required.'}
+    $name='PCStatsSensorService'; $legacyName='EmojiPadSensorService'
+    $root=Join-Path $env:ProgramFiles 'PC Stats Sensor Service'
+    $slots=Join-Path $root 'ServiceSlots'
+    $a=Join-Path $slots 'A'; $b=Join-Path $slots 'B'
+    $exeName='PCStatsSensorService.exe'
+    function CommandLine([string]$dir,[string]$exe=$exeName){'"'+(Join-Path $dir $exe)+'" --service'}
+    $owned=@((CommandLine $a),(CommandLine $b))
+    $legacyDirs=@($a,$b,(Join-Path $env:ProgramFiles 'EmojiPad Rust\ServiceSlots\A'),(Join-Path $env:ProgramFiles 'EmojiPad Rust\ServiceSlots\B'),(Join-Path $env:ProgramFiles 'EmojiPadRustSensorService'))
+    $legacyPaths=@(foreach($dir in $legacyDirs){foreach($exe in @('EmojiPadSensorService.exe','EmojiPadRustSensorService.exe')){CommandLine $dir $exe}})
+    function Service([string]$n=$name){Get-CimInstance -ClassName Win32_Service -Filter "Name='$n'"}
+    function Ordinary([string]$path){
+        $full=[IO.Path]::GetFullPath($path)
+        $pf=[IO.Path]::GetFullPath($env:ProgramFiles).TrimEnd('\')
+        if($full -ne $pf -and -not $full.StartsWith("$pf\",[StringComparison]::OrdinalIgnoreCase)){throw "Refusing path outside Program Files: $path"}
+        # Validate every existing ancestor, not only the final file.
+        $p=$full
+        while($p){
+            if(Test-Path -LiteralPath $p){
+                $item=Get-Item -LiteralPath $p -Force
+                if($item.Attributes -band [IO.FileAttributes]::ReparsePoint){throw "Refusing reparse point: $p"}
             }
+            if($p -eq $pf){break}
+            $p=Split-Path -Parent $p
         }
-        # Configuration and logs are deliberately kept; no user data or shared driver deletion.
+    }
+    function Check-Tree([string]$dir){
+        Ordinary $dir
+        if(Test-Path -LiteralPath $dir){foreach($item in (Get-ChildItem -LiteralPath $dir -Force)){
+            Ordinary $item.FullName
+            if($item.PSIsContainer){Check-Tree $item.FullName}
+        }}
+    }
+    function Exe-Path($svc){
+        if($svc.PathName -notmatch '^"([^"]+)" --service$'){throw 'Unexpected service command line.'}
+        $p=$Matches[1]; Ordinary $p
+        if(-not (Test-Path -LiteralPath $p -PathType Leaf)){throw "Service executable missing: $p"}
+        $p
+    }
+    function Numeric-Version([string]$v){
+        if($v -notmatch '^([0-9]+)\.([0-9]+)\.([0-9]+)(?:\.0)?$'){throw "Unrecognised service version: $v"}
+        [version]("$($Matches[1]).$($Matches[2]).$($Matches[3]).0")
+    }
+    $target=Numeric-Version $TargetVersion
+    function Check-Existing($svc,[bool]$isLegacy){
+        if(-not $svc){return}
+        $allowed=if($isLegacy){$legacyPaths}else{$owned}
+        if($svc.PathName -notin $allowed){throw "Unrecognised service registration. No changes made: $($svc.PathName)"}
+        if($svc.StartName -notin @('LocalSystem','NT AUTHORITY\SYSTEM')){throw 'Custom service account: manual migration required.'}
+        if($svc.State -notin @('Running','Stopped') -or ($svc.StartMode -notin @('Auto','Manual','Disabled')) -or ($svc.State -eq 'Running' -and $svc.StartMode -eq 'Disabled')){throw 'Service is busy or has an unsupported startup mode.'}
+        if(@((Get-Service -Name $svc.Name).DependentServices | Where-Object {$_}).Count){throw 'Service has dependent services: manual migration required.'}
+        $p=Exe-Path $svc
+        if(-not $isLegacy){
+            $installed=Numeric-Version ((Get-Item -LiteralPath $p).VersionInfo.FileVersion)
+            if($installed -gt $target){throw "A newer PCStatsSensorService ($installed) is installed; downgrade refused."}
+        }else{
+            # Older known Rust releases did not all embed a version resource.
+            $v=(Get-Item -LiteralPath $p).VersionInfo.FileVersion
+            if($v -and (Numeric-Version $v) -gt $target){throw 'Legacy executable is newer than this installer; downgrade refused.'}
+        }
+    }
+    function Check-Processes($old,$legacy){
+        if(Get-Process -Name EmojiPadVerifiedFlash,EmojiPadTray,EmojiPadStudio,EmojiPadRustTrayPreview,EmojiPadRustStudio -ErrorAction SilentlyContinue){throw 'Close EmojiPad, Studio and any firmware helper after completing firmware maintenance.'}
+        $allowed=@()
+        if($old -and $old.ProcessId){$allowed+= [uint32]$old.ProcessId}
+        if($legacy -and $legacy.ProcessId){$allowed+= [uint32]$legacy.ProcessId}
+        $console=@(Get-Process -Name EmojiPadRustSensorService,EmojiPadSensorService,PCStatsSensorService -ErrorAction SilentlyContinue | Where-Object {$_.Id -notin $allowed})
+        if($console.Count){throw 'Close all standalone sensor console tests first.'}
+    }
+    function Assert-Same($before,$after){
+        if([bool]$before -ne [bool]$after){throw 'Service registration changed during staging.'}
+        if($before){foreach($field in @('Name','PathName','StartName','StartMode','State','ProcessId')){
+            if($before.$field -ne $after.$field){throw "Service $field changed during staging."}
+        }}
+    }
+    function Stop-Checked([string]$n){
+        $s=Get-Service -Name $n -ErrorAction SilentlyContinue
+        if($s -and $s.Status -ne 'Stopped'){Stop-Service -Name $n -ErrorAction Stop;$s.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(30))}
+        $c=Service $n
+        if($c -and $c.State -ne 'Stopped'){throw "Cannot confirm $n stopped."}
+    }
+    function Set-Mode([string]$n,[string]$m){
+        $mode=if($m -eq 'Auto'){'Automatic'}else{$m}
+        Set-Service -Name $n -StartupType $mode -ErrorAction Stop
+    }
+    function Start-Checked([string]$n,[string]$path){
+        Start-Service -Name $n -ErrorAction Stop
+        (Get-Service -Name $n).WaitForStatus('Running',[TimeSpan]::FromSeconds(25))
+        Start-Sleep -Seconds 4
+        $c=Service $n
+        if(-not $c -or $c.State -ne 'Running' -or -not $c.ProcessId -or $c.PathName -ne $path){throw "$n failed startup verification."}
+    }
+    function Change-Path([string]$path){
+        $r=Invoke-CimMethod -InputObject (Service) -MethodName Change -Arguments @{PathName=$path}
+        if($r.ReturnValue -ne 0 -or (Service).PathName -ne $path){throw "Service path change failed: $($r.ReturnValue)"}
+    }
+    function Delayed([string]$n){Get-ItemPropertyValue -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$n" -Name DelayedAutoStart -ErrorAction SilentlyContinue}
+    function Restore-Mode($svc,$delay){
+        Set-Mode $svc.Name $svc.StartMode
+        $reg="HKLM:\SYSTEM\CurrentControlSet\Services\$($svc.Name)"
+        if($null -ne $delay){Set-ItemProperty -LiteralPath $reg -Name DelayedAutoStart -Type DWord -Value $delay}
+        else{Remove-ItemProperty -LiteralPath $reg -Name DelayedAutoStart -ErrorAction SilentlyContinue}
+    }
+    function Delete-Stopped([string]$n,[string]$path){
+        $s=Service $n
+        if(-not $s){return}
+        if($s.PathName -ne $path -or $s.State -ne 'Stopped'){throw "Refusing deletion of altered or running $n."}
+        $r=Invoke-CimMethod -InputObject $s -MethodName Delete
+        if($r.ReturnValue -ne 0){throw "Service deletion failed: $($r.ReturnValue)"}
+        for($attempt=0;$attempt -lt 20;$attempt++){
+            if(-not (Service $n)){return}
+            Start-Sleep -Milliseconds 250
+        }
+        throw "Service $n deletion is pending; keep it disabled and review the migration receipt."
+    }
+    function Same-File([string]$one,[string]$two){
+        Ordinary $one; Ordinary $two
+        (Test-Path -LiteralPath $one -PathType Leaf) -and (Test-Path -LiteralPath $two -PathType Leaf) -and ((Get-FileHash -LiteralPath $one -Algorithm SHA256).Hash -eq (Get-FileHash -LiteralPath $two -Algorithm SHA256).Hash)
+    }
+
+    Check-Tree $root
+    $old=Service
+    $legacy=Service $legacyName
+    if($Mode -in @('UninstallPreflight','Uninstall')){
+        # A standalone uninstall must never remove the legacy service or files.
+        if($old -and $old.PathName -notin $owned){throw 'Refusing uninstall of non-owned PCStatsSensorService.'}
+        if($old){Check-Existing $old $false}
+        Check-Processes $old $legacy
+        if($Mode -eq 'Uninstall' -and $old){Set-Mode $name 'Disabled';Stop-Checked $name; Delete-Stopped $name $old.PathName}
+        Write-Output 'Uninstall check complete; rollback files, configuration and logs retained.'
         exit 0
     }
-    Check-Existing $old
+    if($old -and $legacy){throw 'Both service registrations exist. Refusing automatic changes. Check the migration receipt and resolve the old disabled registration deliberately.'}
+    Check-Existing $old $false
+    Check-Existing $legacy $true
+    Check-Processes $old $legacy
+    if($legacy -and -not $AllowLegacyMigration){throw 'Legacy EmojiPadSensorService detected. Explicit migration approval required; no changes made.'}
     if($Mode -eq 'Preflight'){Write-Output 'Installation preflight passed.';exit 0}
+
+    # Stage into a slot which is not used by EITHER service. Never overwrite
+    # the active legacy executable or its configuration, even in these same slots.
+    $prior=if($old){Split-Path -Parent (Exe-Path $old)}elseif($legacy){Split-Path -Parent (Exe-Path $legacy)}else{$null}
+    $dest=if($prior -eq $a){$b}else{$a}
+    $new=CommandLine $dest
     $payload=Join-Path $root 'setup\SensorService'
     Check-Tree $payload
-    $dest=if($old -and $old.PathName -in $slotA){$b}else{$a}
-    $new=CommandLine $dest
+    $sourceExe=Join-Path $payload $exeName
+    if(-not (Test-Path -LiteralPath $sourceExe -PathType Leaf)){throw 'Missing staged service executable.'}
+    if((Numeric-Version ((Get-Item -LiteralPath $sourceExe).VersionInfo.FileVersion)) -ne $target){throw 'Staged service version mismatch.'}
     $sourceConfig=Join-Path $payload 'service.conf'
-    if($old -and $old.PathName -in ($owned+$standalone)){
-        $prior=if($old.PathName -in $slotA){$a}elseif($old.PathName -in $slotB){$b}else{$legacyRust}
-        $candidate=Join-Path $prior 'service.conf'
-        if(Test-Path -LiteralPath $candidate -PathType Leaf){$sourceConfig=$candidate}
-    } elseif(-not $old) {
-        $candidate=Join-Path $dest 'service.conf'
-        if(Test-Path -LiteralPath $candidate -PathType Leaf){$sourceConfig=$candidate}
+    $preserve=$false
+    if($prior){$candidate=Join-Path $prior 'service.conf';if(Test-Path -LiteralPath $candidate -PathType Leaf){$sourceConfig=$candidate;$preserve=$true}}
+    Ordinary $sourceConfig
+    if((Get-Item -LiteralPath $sourceConfig).Length -gt 16384){throw 'Configuration too large.'}
+    $hashes=@{'AMDFamily17.bin'='DAE74615761B78BDF064DFB3E136252DDCC6FC727D88F14738D0E5800D427A91';'IntelMSR.bin'='D6ED85D65AB17A22F813EF98207D6D537155EE2DED5976A21CB48413C9B92E5F'}
+    foreach($m in $hashes.Keys){if((Get-FileHash -LiteralPath (Join-Path $payload "modules\$m") -Algorithm SHA256).Hash -ne $hashes[$m]){throw "Bad module: $m"}}
+    if($old -and $old.State -eq 'Running' -and $old.StartMode -eq 'Auto' -and $preserve){
+        $same=Same-File $sourceExe (Join-Path $prior $exeName)
+        foreach($m in $hashes.Keys){$same=$same -and (Same-File (Join-Path $payload "modules\$m") (Join-Path $prior "modules\$m"))}
+        if($same){Write-Output 'Shared service already current and running. No restart.';exit 0}
     }
-    $hashes=@{ 'AMDFamily17.bin'='DAE74615761B78BDF064DFB3E136252DDCC6FC727D88F14738D0E5800D427A91'; 'IntelMSR.bin'='D6ED85D65AB17A22F813EF98207D6D537155EE2DED5976A21CB48413C9B92E5F' }
+    Ordinary $dest; New-Item -ItemType Directory -Path (Join-Path $dest 'modules') -Force | Out-Null; Check-Tree $dest
+    Copy-Item -LiteralPath $sourceExe -Destination (Join-Path $dest $exeName) -Force
+    $newConfig=Join-Path $dest 'service.conf'
+    if($preserve){
+        Copy-Item -LiteralPath $sourceConfig -Destination $newConfig -Force
+        if(-not (Same-File $sourceConfig $newConfig)){throw 'Existing service config copy verification failed.'}
+    }else{
+        $raw=[IO.File]::ReadAllText($sourceConfig)
+        $lines=@($raw -split '\r?\n' | Where-Object {$_ -notmatch '^\s*cpu_mode\s*='})
+        [IO.File]::WriteAllText($newConfig,($lines -join "`r`n").TrimEnd()+"`r`ncpu_mode=$CpuMode`r`n",[Text.UTF8Encoding]::new($false))
+    }
     foreach($m in $hashes.Keys){
-        $from=Join-Path $payload "modules\$m"
-        if((Get-FileHash -LiteralPath $from -Algorithm SHA256).Hash -ne $hashes[$m]){throw "Bad module: $m"}
+        Copy-Item -LiteralPath (Join-Path $payload "modules\$m") -Destination (Join-Path $dest "modules\$m") -Force
+        if((Get-FileHash -LiteralPath (Join-Path $dest "modules\$m") -Algorithm SHA256).Hash -ne $hashes[$m]){throw "Staged module mismatch: $m"}
     }
-    if($old -and $old.PathName -in @((CommandLine $a),(CommandLine $b)) -and $old.State -eq 'Running' -and $old.StartMode -eq 'Auto'){
-        $active=if($old.PathName -in $slotA){$a}else{$b}
-        $identical=Same-File (Join-Path $payload $exeName) (Join-Path $active $exeName)
-        foreach($m in $hashes.Keys){
-            $identical=$identical -and (Same-File (Join-Path $payload "modules\$m") (Join-Path $active "modules\$m"))
+    if(-not (Same-File $sourceExe (Join-Path $dest $exeName))){throw 'Staged executable mismatch.'}
+    Assert-Same $old (Service)
+    Assert-Same $legacy (Service $legacyName)
+    Check-Processes $old $legacy
+    $oldDelayed=if($old){Delayed $name}else{$null}
+    $legacyDelayed=if($legacy){Delayed $legacyName}else{$null}
+    # Keep the receipt separate from the service configuration and retain the
+    # original files. A handoff interrupted by power loss can be inspected.
+    $receiptPath=Join-Path $root ('setup\service-switch-'+[guid]::NewGuid().ToString('N')+'.json')
+    Ordinary $receiptPath
+    $receipt=[ordered]@{Status='Staged';PreviousName=if($legacy){$legacyName}elseif($old){$name}else{''};PreviousPath=if($legacy){$legacy.PathName}elseif($old){$old.PathName}else{''};PreviousStartMode=if($legacy){$legacy.StartMode}elseif($old){$old.StartMode}else{''};PreviousDelayedStart=if($legacy){$legacyDelayed}else{$oldDelayed};WasRunning=if($legacy){$legacy.State -eq 'Running'}elseif($old){$old.State -eq 'Running'}else{$false};NewPath=$new;ConfigSource=$sourceConfig}
+    $receipt | ConvertTo-Json | Set-Content -LiteralPath $receiptPath -Encoding UTF8 -ErrorAction Stop
+    $legacyTouched=$false; $oldTouched=$false; $created=$false
+    try{
+        if($legacy){
+            # Disable before stopping. At no point may both providers run.
+            $legacyTouched=$true
+            Set-Mode $legacyName 'Disabled'
+            Stop-Checked $legacyName
+            $l=Service $legacyName
+            if(-not $l -or $l.StartMode -ne 'Disabled' -or $l.State -ne 'Stopped' -or $l.PathName -ne $legacy.PathName){throw 'Cannot confirm disabled legacy service.'}
+            if(Service){throw 'Canonical service appeared during migration.'}
         }
-        $config=Join-Path $active 'service.conf'
-        if(Test-Path -LiteralPath $config -PathType Leaf){
-            $identical=$identical -and ([IO.File]::ReadAllText($config) -ceq (Get-CpuConfig $sourceConfig))
-        }else{$identical=$false}
-        if($identical){
-            Write-Output 'Sensor service is already current and running. No restart or slot switch needed.'
-            exit 0
-        }
-    }
-    New-Item -ItemType Directory -Path (Join-Path $dest 'modules') -Force | Out-Null
-    Check-Tree $dest
-    # The active service's executable/configuration is NEVER overwritten.
-    Copy-Item -LiteralPath (Join-Path $payload $exeName) -Destination (Join-Path $dest $exeName) -Force
-    Write-CpuConfig $sourceConfig (Join-Path $dest 'service.conf')
-    foreach($m in $hashes.Keys){
-        $from=Join-Path $payload "modules\$m"
-        if((Get-FileHash -LiteralPath $from -Algorithm SHA256).Hash -ne $hashes[$m]){throw "Bad module: $m"}
-        Copy-Item -LiteralPath $from -Destination (Join-Path $dest "modules\$m") -Force
-    }
-    if(-not (Same-File (Join-Path $payload $exeName) (Join-Path $dest $exeName))){throw 'Staged sensor executable differs from payload.'}
-    foreach($m in $hashes.Keys){
-        if((Get-FileHash -LiteralPath (Join-Path $dest "modules\$m") -Algorithm SHA256).Hash -ne $hashes[$m]){throw "Staged module verification failed: $m"}
-    }
-    $current=Service
-    if ([bool]$current -ne [bool]$old -or ($old -and ($current.PathName -ne $old.PathName -or $current.StartName -ne $old.StartName -or $current.StartMode -ne $old.StartMode -or $current.State -ne $old.State -or $current.ProcessId -ne $old.ProcessId))) {
-        throw 'Service registration or state changed during staging; retry installation.'
-    }
-    Check-Processes $current
-    # Only now stop the existing service; preserve SCM identity, account and recovery actions.
-    $changed=$false
-    $wasRunning=[bool]($old -and $old.State -eq 'Running')
-    $reg="HKLM:\SYSTEM\CurrentControlSet\Services\$name"
-    $wasDelayed=$null
-    if($old){$wasDelayed=Get-ItemPropertyValue -LiteralPath $reg -Name DelayedAutoStart -ErrorAction SilentlyContinue}
-    $oldMode=if($old -and $old.StartMode -eq 'Auto'){'Automatic'}elseif($old){[string]$old.StartMode}else{''}
-    $receipt=[ordered]@{PreviousPath=if($old){[string]$old.PathName}else{''};PreviousStartMode=$oldMode;PreviousDelayedStart=$wasDelayed;WasRunning=$wasRunning;NewPath=$new}
-    $receipt | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $root 'setup\service-switch.json') -Encoding UTF8
-    try {
         if($old){
-            Stop-Current
-            Change-ServicePath $new $(if($oldMode -eq 'Automatic'){''}else{'Automatic'})
-            $changed=$true
+            $oldTouched=$true
+            Stop-Checked $name
+            Set-Mode $name 'Manual'
+            Change-Path $new
         }else{
-            New-Service -Name $name -BinaryPathName $new -DisplayName 'PC Stats / EmojiPad Sensor Service' -Description 'Read-only native hardware telemetry' -StartupType Automatic | Out-Null
-            $changed=$true
+            if(Service){throw 'Canonical service registration unexpectedly exists.'}
+            New-Service -Name $name -BinaryPathName $new -DisplayName 'PC Stats Sensor Service' -Description 'Read-only native hardware telemetry' -StartupType Manual | Out-Null
+            $created=$true
         }
-        if((Service).PathName -ne $new){throw 'Service path verification failed.'}
-        Start-Current
+        if((Service).PathName -ne $new){throw 'New service path verification failed.'}
+        if($legacy -and ((Service $legacyName).State -ne 'Stopped' -or (Service $legacyName).StartMode -ne 'Disabled')){throw 'Legacy provider not stopped and disabled.'}
+        Start-Checked $name $new
+        Set-Mode $name 'Auto'
+        if((Service).StartMode -ne 'Auto' -or (Service).State -ne 'Running'){throw 'New service not running automatically.'}
+        $receipt.Status='NewVerified'
     }catch{
         $failure=$_
         try{
-            if($changed){
-                Stop-Current
-                if($old){
-                    Change-ServicePath ([string]$old.PathName) $oldMode
-                    if($null -ne $wasDelayed){Set-ItemProperty -LiteralPath $reg -Name DelayedAutoStart -Type DWord -Value $wasDelayed}
-                    else{Remove-ItemProperty -LiteralPath $reg -Name DelayedAutoStart -ErrorAction SilentlyContinue}
-                }else{Remove-OwnedRegistration}
+            if($oldTouched){
+                Stop-Checked $name
+                Change-Path $old.PathName
+                Restore-Mode $old $oldDelayed
+                if($old.State -eq 'Running'){Start-Checked $name $old.PathName}
+            }elseif($created){
+                $c=Service
+                if($c -and $c.PathName -ne $new){throw 'Unexpected new registration; refusing rollback deletion.'}
+                if($c){Set-Mode $name 'Disabled';Stop-Checked $name;Delete-Stopped $name $new}
             }
-            if($wasRunning){Start-Current}
-        }catch{Write-Warning "Service rollback failed. Previous registration was: $($old.PathName). $_"}
+            if($legacyTouched){
+                # Fail closed if the new service cannot be removed or proved
+                # disabled and stopped. Never restart legacy alongside it.
+                $c=Service
+                if($c -and ($c.PathName -ne $new -or $c.State -ne 'Stopped' -or $c.StartMode -ne 'Disabled')){throw 'Canonical service may still run; legacy remains disabled.'}
+                $l=Service $legacyName
+                if(-not $l -or $l.PathName -ne $legacy.PathName){throw 'Legacy registration changed; manual recovery required.'}
+                Restore-Mode $legacy $legacyDelayed
+                if($legacy.State -eq 'Running'){Start-Checked $legacyName $legacy.PathName}
+            }
+            $receipt.Status='RolledBack'
+        }catch{ $receipt.Status='RecoveryRequired';Write-Warning "Rollback incomplete: $_. Receipt: $receiptPath" }
+        try{$receipt | ConvertTo-Json | Set-Content -LiteralPath $receiptPath -Encoding UTF8}catch{Write-Warning "Could not update receipt: $_"}
         throw $failure
     }
-    Write-Host "PC Stats sensor service running: $new"
+    # Commit only after startup verification. Delete the old SCM registration
+    # last; it is already disabled/stopped. Never delete its files or registry
+    # settings. If deletion is refused, keep the working new service and
+    # the disabled legacy registration rather than restarting two providers.
+    if($legacy){
+        try{
+            $l=Service $legacyName
+            if(-not $l -or $l.PathName -ne $legacy.PathName -or $l.State -ne 'Stopped' -or $l.StartMode -ne 'Disabled'){throw 'Legacy cleanup state unexpected.'}
+            if((Service).State -ne 'Running' -or (Service).PathName -ne $new){throw 'New service no longer verified.'}
+            Delete-Stopped $legacyName $legacy.PathName
+            $receipt.Status='Migrated'
+        }catch{
+            $cleanupFailure=$_
+            $l=Service $legacyName
+            if($l -and ($l.State -ne 'Stopped' -or $l.StartMode -ne 'Disabled')){
+                # An external change interrupted cleanup. Fail closed:
+                # shut down the new provider rather than permit competition.
+                $receipt.Status='RecoveryRequired'
+                try{if((Service).PathName -eq $new){Set-Mode $name 'Disabled';Stop-Checked $name}}catch{Write-Warning "Could not stop the new provider: $_"}
+                $receipt | ConvertTo-Json | Set-Content -LiteralPath $receiptPath -Encoding UTF8
+                throw "Legacy service unexpectedly enabled during cleanup. Review both services and $receiptPath before use."
+            }
+            $receipt.Status='LegacyCleanupPending'
+            Write-Warning "Automatic legacy cleanup did not complete. New provider was verified; keep legacy disabled. Receipt: $receiptPath. $cleanupFailure"
+        }
+    }else{$receipt.Status='Installed'}
+    try{$receipt | ConvertTo-Json | Set-Content -LiteralPath $receiptPath -Encoding UTF8}catch{Write-Warning "Could not update receipt: $_"}
+    Write-Output "PC Stats Sensor Service ready: $new. Receipt: $receiptPath"
     exit 0
 }catch{
     $message=[string]$_
-    # The installer captures the real error, including failures before preflight.
-    # No persistent stale error file and no additional writes during preflight.
-    Write-Output ("EMOJIPAD_ERROR: $message")
+    Write-Output ("PCSTATS_ERROR: $message")
     Write-Error -ErrorAction Continue $message
     exit 1
 }

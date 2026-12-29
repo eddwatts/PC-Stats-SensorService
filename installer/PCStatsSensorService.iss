@@ -44,9 +44,10 @@ Source: "Manage-Install.ps1"; Flags: dontcopy
 Source: "Manage-Install.ps1"; DestDir: "{app}\setup"; Flags: ignoreversion
 Source: "SensorService.ico"; DestDir: "{app}\setup"; Flags: ignoreversion
 Source: "README.md"; DestDir: "{app}\setup"; Flags: ignoreversion
+Source: "MIGRATION.md"; DestDir: "{app}\setup"; Flags: ignoreversion
 Source: "THIRD_PARTY.md"; DestDir: "{app}\setup"; Flags: ignoreversion
 Source: "LGPL-2.1.txt"; DestDir: "{app}\setup"; Flags: ignoreversion
-Source: "payload\SensorService\EmojiPadSensorService.exe"; DestDir: "{app}\setup\SensorService"; Flags: ignoreversion
+Source: "payload\SensorService\PCStatsSensorService.exe"; DestDir: "{app}\setup\SensorService"; Flags: ignoreversion
 Source: "payload\SensorService\service.conf"; DestDir: "{app}\setup\SensorService"; Flags: ignoreversion
 Source: "payload\SensorService\modules\AMDFamily17.bin"; DestDir: "{app}\setup\SensorService\modules"; Flags: ignoreversion
 Source: "payload\SensorService\modules\IntelMSR.bin"; DestDir: "{app}\setup\SensorService\modules"; Flags: ignoreversion
@@ -60,13 +61,14 @@ Name: "{group}\Installation guide"; Filename: "{app}\setup\README.md"
 [Code]
 var
   PawnRestart: Boolean;
+  LegacyApproved: Boolean;
   ManagerDetail: String;
 
 procedure ManagerLog(const S: String; const Error, FirstLine: Boolean);
 begin
   Log(S);
-  if Pos('EMOJIPAD_ERROR: ', S) = 1 then
-    ManagerDetail := Copy(S, Length('EMOJIPAD_ERROR: ') + 1, 1500);
+  if Pos('PCSTATS_ERROR: ', S) = 1 then
+    ManagerDetail := Copy(S, Length('PCSTATS_ERROR: ') + 1, 1500);
 end;
 
 function Manager(const Script, Params: String; var ExitCode: Integer): Boolean;
@@ -95,6 +97,24 @@ begin
     if ManagerDetail = '' then ManagerDetail := 'PowerShell helper exited with code ' + IntToStr(ExitCode);
 end;
 
+function HasParam(const Wanted: String): Boolean;
+var I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+    if CompareText(ParamStr(I), Wanted) = 0 then
+    begin
+      Result := True;
+      exit;
+    end;
+end;
+
+function ServiceParams(): String;
+begin
+  Result := ' -TargetVersion {#AppVersion}';
+  if LegacyApproved then Result := Result + ' -AllowLegacyMigration';
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var Code: Integer;
 begin
@@ -104,16 +124,31 @@ begin
     Result := 'A custom install path is not supported. Use the protected Program Files directory.';
     exit;
   end;
+  if RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\EmojiPadSensorService') and not LegacyApproved then
+  begin
+    if HasParam('/MIGRATELEGACY') then LegacyApproved := True
+    else if not WizardSilent then
+      LegacyApproved := SuppressibleMsgBox('Replace the recognised legacy EmojiPad sensor service with the shared PC Stats Sensor Service? The legacy provider will be stopped and disabled before the new one starts. Configuration and device registrations are retained; failure triggers rollback. Close other installers and make sure the PC controller is safe during telemetry interruption.', mbConfirmation, MB_YESNO, IDNO) = IDYES;
+    if not LegacyApproved then
+    begin
+      Result := 'Legacy migration not approved. No service changes made.';
+      exit;
+    end;
+  end;
   ExtractTemporaryFile('Manage-Install.ps1');
-  if not Manager(ExpandConstant('{tmp}\Manage-Install.ps1'), '-Mode Preflight', Code) or (Code <> 0) then
-    Result := 'Sensor service installation preflight refused. ' + ManagerDetail + #13#10 +
-      'If EmojiPad already installed the same service, you do not need another copy.';
+  if not Manager(ExpandConstant('{tmp}\Manage-Install.ps1'), '-Mode Preflight' + ServiceParams(), Code) or (Code <> 0) then
+    Result := 'Sensor service installation preflight refused. ' + ManagerDetail;
 end;
 
 function PawnMode(): String;
 var FileName: String; Code: Integer;
 begin
   Result := 'auto';
+  if HasParam('/CPUMODE=NATIVE') then
+  begin
+    Result := 'native';
+    exit;
+  end;
 #ifdef IncludePawnIO
   if not WizardIsTaskSelected('pawnio') then exit;
   if FileExists(ExpandConstant('{autopf}\PawnIO\PawnIOLib.dll')) or
@@ -139,7 +174,7 @@ begin
   begin
     CpuMode := PawnMode();
     WizardForm.StatusLabel.Caption := 'Installing the shared PC Stats sensor service...';
-    if not Manager(ExpandConstant('{app}\setup\Manage-Install.ps1'), '-Mode Install -CpuMode ' + CpuMode, Code) or (Code <> 0) then
+    if not Manager(ExpandConstant('{app}\setup\Manage-Install.ps1'), '-Mode Install -CpuMode ' + CpuMode + ServiceParams(), Code) or (Code <> 0) then
       RaiseException('Sensor service setup failed. Previous registration was preserved or restored where possible. ' + ManagerDetail);
   end;
 end;
@@ -150,7 +185,7 @@ begin Result := PawnRestart; end;
 function InitializeUninstall(): Boolean;
 var Code: Integer;
 begin
-  Result := Manager(ExpandConstant('{app}\setup\Manage-Install.ps1'), '-Mode UninstallPreflight', Code);
+  Result := Manager(ExpandConstant('{app}\setup\Manage-Install.ps1'), '-Mode UninstallPreflight -TargetVersion {#AppVersion}', Code);
   if Result then Result := Code = 0;
   if not Result then SuppressibleMsgBox('Uninstall preflight refused. ' + ManagerDetail, mbError, MB_OK, IDOK);
 end;
@@ -160,7 +195,7 @@ var Code: Integer;
 begin
   if CurUninstallStep = usUninstall then
   begin
-    if not Manager(ExpandConstant('{app}\setup\Manage-Install.ps1'), '-Mode Uninstall', Code) or (Code <> 0) then
+    if not Manager(ExpandConstant('{app}\setup\Manage-Install.ps1'), '-Mode Uninstall -TargetVersion {#AppVersion}', Code) or (Code <> 0) then
       RaiseException('Service removal refused. No unrelated service is removed. ' + ManagerDetail);
   end;
 end;
