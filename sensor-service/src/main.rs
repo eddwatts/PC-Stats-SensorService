@@ -8,6 +8,8 @@ mod pawnio;
 mod math;
 #[cfg(any(test, all(windows, target_arch = "x86_64")))]
 mod protocol;
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+mod multicast;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod acpi;
 #[cfg(all(windows, target_arch = "x86_64"))]

@@ -1,13 +1,18 @@
 # Shared service lifecycle. Only elevated trusted setup may invoke this script.
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory=$true)][ValidateSet('Preflight','Install','UninstallPreflight','Uninstall')][string]$Mode,
+    [Parameter(Mandatory=$true)][ValidateSet('Preflight','Install','QueryDisplayName','UninstallPreflight','Uninstall')][string]$Mode,
     [ValidateSet('auto','native')][string]$CpuMode='auto',
-    [string]$TargetVersion='0.3.10',
-    [switch]$AllowLegacyMigration
+    [string]$TargetVersion='0.3.13',
+    [switch]$AllowLegacyMigration,
+    [ValidatePattern('\A[A-Za-z0-9][A-Za-z0-9_-]{0,35}\z')][string]$DisplayName,
+    [switch]$UseWindowsName
 )
 $ErrorActionPreference='Stop'
 try {
+    if($PSBoundParameters.ContainsKey('DisplayName') -and $UseWindowsName){throw 'Choose either DisplayName or UseWindowsName.'}
+    $renameRequested=$PSBoundParameters.ContainsKey('DisplayName') -or $UseWindowsName
+    $desiredName=if($UseWindowsName){''}else{$DisplayName}
     $principal=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
     if(-not [Environment]::Is64BitProcess -or -not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw '64-bit administrator required.'}
     $name='PCStatsSensorService'; $legacyName='EmojiPadSensorService'
@@ -34,6 +39,27 @@ try {
             if($p -eq $pf){break}
             $p=Split-Path -Parent $p
         }
+    }
+    function Read-DisplayName([string]$path){
+        Ordinary $path
+        if(-not (Test-Path -LiteralPath $path -PathType Leaf)){return [pscustomobject]@{Present=$false;Value=''}}
+        if((Get-Item -LiteralPath $path).Length -gt 16384){throw 'Configuration too large.'}
+        $raw=[IO.File]::ReadAllText($path)
+        $names=[regex]::Matches($raw,'(?m)^[ \t]*display_name[ \t]*=[ \t]*([^\r\n]*)')
+        $value=if($names.Count){$names[$names.Count-1].Groups[1].Value.Trim()}else{''}
+        if($value -and $value -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9_-]{0,35}\z'){throw 'Invalid saved display_name; correct service.conf first.'}
+        [pscustomobject]@{Present=($names.Count -gt 0);Value=$value}
+    }
+    function Write-DisplayName([string]$path,[string]$value){
+        Ordinary $path
+        $raw=[IO.File]::ReadAllText($path)
+        $pattern='(?m)^[ \t]*display_name[ \t]*=[^\r\n]*'
+        if([regex]::IsMatch($raw,$pattern)){$updated=[regex]::Replace($raw,$pattern,('display_name='+$value))}
+        else{$updated=$raw.TrimEnd([char[]]@([char]13,[char]10))+[Environment]::NewLine+"display_name=$value"+[Environment]::NewLine}
+        if([Text.Encoding]::UTF8.GetByteCount($updated) -gt 16384){throw 'Updated config too large.'}
+        [IO.File]::WriteAllText($path,$updated,[Text.UTF8Encoding]::new($false))
+        $check=Read-DisplayName $path
+        if(-not $check.Present -or $check.Value -cne $value){throw 'Friendly name write verification failed.'}
     }
     function Check-Tree([string]$dir){
         Ordinary $dir
@@ -91,8 +117,16 @@ try {
         if($c -and $c.State -ne 'Stopped'){throw "Cannot confirm $n stopped."}
     }
     function Set-Mode([string]$n,[string]$m){
-        $mode=if($m -eq 'Auto'){'Automatic'}else{$m}
-        Set-Service -Name $n -StartupType $mode -ErrorAction Stop
+        if($m -in @('Auto','DelayedAuto')){
+            # Use SCM's explicit auto/delayed-auto modes, including on Windows
+            # PowerShell 5.1 where Set-Service cannot request delayed-auto.
+            $start=if($m -eq 'Auto'){'auto'}else{'delayed-auto'}
+            $sc=Join-Path ([Environment]::SystemDirectory) 'sc.exe'
+            & $sc config $n 'start=' $start | Out-Null
+            if($LASTEXITCODE -ne 0){throw "Could not set $n startup mode to $start (sc.exe exit $LASTEXITCODE)."}
+        }else{
+            Set-Service -Name $n -StartupType $m -ErrorAction Stop
+        }
     }
     function Start-Checked([string]$n,[string]$path){
         Start-Service -Name $n -ErrorAction Stop
@@ -105,12 +139,42 @@ try {
         $r=Invoke-CimMethod -InputObject (Service) -MethodName Change -Arguments @{PathName=$path}
         if($r.ReturnValue -ne 0 -or (Service).PathName -ne $path){throw "Service path change failed: $($r.ReturnValue)"}
     }
-    function Delayed([string]$n){Get-ItemPropertyValue -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$n" -Name DelayedAutoStart -ErrorAction SilentlyContinue}
+    function Delayed([string]$n){
+        # The registry key must exist, but DelayedAutoStart is optional.
+        # Reading the value through RegistryKey avoids the terminating
+        # missing-property error raised by Get-ItemPropertyValue.
+        $reg="HKLM:\SYSTEM\CurrentControlSet\Services\$n"
+        $key=Get-Item -LiteralPath $reg -ErrorAction Stop
+        try{
+            if($key.GetValueNames() -notcontains 'DelayedAutoStart'){return $null}
+            if($key.GetValueKind('DelayedAutoStart') -ne [Microsoft.Win32.RegistryValueKind]::DWord){
+                throw "Unexpected DelayedAutoStart value type for $n."
+            }
+            $key.GetValue('DelayedAutoStart')
+        }finally{$key.Dispose()}
+    }
+    function Assert-ImmediateAutomatic([string]$n){
+        $current=Service $n
+        if(-not $current -or $current.StartMode -ne 'Auto' -or $current.State -ne 'Running' -or -not $current.ProcessId){
+            throw "$n is not running with Automatic startup."
+        }
+        $delay=Delayed $n
+        if($null -ne $delay -and $delay -ne 0){throw "$n still has delayed startup enabled."}
+    }
     function Restore-Mode($svc,$delay){
-        Set-Mode $svc.Name $svc.StartMode
+        # Restore the SCM mode first, then the exact previous registry value
+        # (including absence). A rollback must not convert a delayed service.
+        $mode=if($svc.StartMode -eq 'Auto' -and $null -ne $delay -and $delay -ne 0){'DelayedAuto'}else{$svc.StartMode}
+        Set-Mode $svc.Name $mode
         $reg="HKLM:\SYSTEM\CurrentControlSet\Services\$($svc.Name)"
-        if($null -ne $delay){Set-ItemProperty -LiteralPath $reg -Name DelayedAutoStart -Type DWord -Value $delay}
-        else{Remove-ItemProperty -LiteralPath $reg -Name DelayedAutoStart -ErrorAction SilentlyContinue}
+        if($null -ne $delay){
+            New-ItemProperty -LiteralPath $reg -Name DelayedAutoStart -PropertyType DWord -Value $delay -Force -ErrorAction Stop | Out-Null
+        }elseif($null -ne (Delayed $svc.Name)){
+            Remove-ItemProperty -LiteralPath $reg -Name DelayedAutoStart -ErrorAction Stop
+        }
+        if((Delayed $svc.Name) -ne $delay -or (Service $svc.Name).StartMode -ne $svc.StartMode){
+            throw "Startup mode rollback verification failed for $($svc.Name)."
+        }
     }
     function Delete-Stopped([string]$n,[string]$path){
         $s=Service $n
@@ -142,8 +206,18 @@ try {
         exit 0
     }
     if($old -and $legacy){throw 'Both service registrations exist. Refusing automatic changes. Check the migration receipt and resolve the old disabled registration deliberately.'}
+    # A newer canonical service is kept by older EmojiPad installers; do not edit it.
+    if($Mode -eq 'QueryDisplayName' -and $old -and $old.PathName -in $owned){
+        if((Numeric-Version ((Get-Item -LiteralPath (Exe-Path $old)).VersionInfo.FileVersion)) -gt $target){exit 10}
+    }
     Check-Existing $old $false
     Check-Existing $legacy $true
+    if($Mode -eq 'QueryDisplayName'){
+        $queryDir=if($old){Split-Path -Parent (Exe-Path $old)}elseif($legacy){Split-Path -Parent (Exe-Path $legacy)}else{$null}
+        $saved=if($queryDir){(Read-DisplayName (Join-Path $queryDir 'service.conf')).Value}else{''}
+        Write-Output ('PCSTATS_DISPLAY_NAME: '+$saved)
+        exit 0
+    }
     Check-Processes $old $legacy
     if($legacy -and -not $AllowLegacyMigration){throw 'Legacy EmojiPadSensorService detected. Explicit migration approval required; no changes made.'}
     if($Mode -eq 'Preflight'){Write-Output 'Installation preflight passed.';exit 0}
@@ -163,12 +237,41 @@ try {
     if($prior){$candidate=Join-Path $prior 'service.conf';if(Test-Path -LiteralPath $candidate -PathType Leaf){$sourceConfig=$candidate;$preserve=$true}}
     Ordinary $sourceConfig
     if((Get-Item -LiteralPath $sourceConfig).Length -gt 16384){throw 'Configuration too large.'}
+    $renameChanged=$false
+    if($renameRequested){$existing=Read-DisplayName $sourceConfig;$renameChanged=(-not $existing.Present -or $existing.Value -cne $desiredName)}
     $hashes=@{'AMDFamily17.bin'='DAE74615761B78BDF064DFB3E136252DDCC6FC727D88F14738D0E5800D427A91';'IntelMSR.bin'='D6ED85D65AB17A22F813EF98207D6D537155EE2DED5976A21CB48413C9B92E5F'}
     foreach($m in $hashes.Keys){if((Get-FileHash -LiteralPath (Join-Path $payload "modules\$m") -Algorithm SHA256).Hash -ne $hashes[$m]){throw "Bad module: $m"}}
-    if($old -and $old.State -eq 'Running' -and $old.StartMode -eq 'Auto' -and $preserve){
+    if($old -and $old.State -eq 'Running' -and $preserve){
         $same=Same-File $sourceExe (Join-Path $prior $exeName)
         foreach($m in $hashes.Keys){$same=$same -and (Same-File (Join-Path $payload "modules\$m") (Join-Path $prior "modules\$m"))}
-        if($same){Write-Output 'Shared service already current and running. No restart.';exit 0}
+        if($same -and -not $renameChanged){
+            # Repair startup policy in place, without interrupting telemetry.
+            Assert-Same $old (Service)
+            $previousDelay=Delayed $name
+            if($old.StartMode -ne 'Auto' -or ($null -ne $previousDelay -and $previousDelay -ne 0)){
+                try{
+                    Set-Mode $name 'Auto'
+                    Assert-ImmediateAutomatic $name
+                    $updated=Service
+                    if($updated.PathName -ne $old.PathName -or $updated.StartName -ne $old.StartName -or $updated.ProcessId -ne $old.ProcessId){
+                        throw 'Service registration or process changed during startup-mode correction.'
+                    }
+                }catch{
+                    $failure=$_
+                    try{
+                        $current=Service
+                        if(-not $current -or $current.PathName -ne $old.PathName -or $current.StartName -ne $old.StartName -or $current.ProcessId -ne $old.ProcessId){
+                            throw 'Registration or process changed; refusing automatic rollback of startup mode.'
+                        }
+                        Restore-Mode $old $previousDelay
+                    }catch{Write-Warning "Startup-mode rollback incomplete: $_"}
+                    throw $failure
+                }
+                Write-Output 'Startup mode corrected to Automatic (not delayed).'
+            }else{Assert-ImmediateAutomatic $name}
+            Write-Output 'Shared service already current and running. No restart.'
+            exit 0
+        }
     }
     Ordinary $dest; New-Item -ItemType Directory -Path (Join-Path $dest 'modules') -Force | Out-Null; Check-Tree $dest
     Copy-Item -LiteralPath $sourceExe -Destination (Join-Path $dest $exeName) -Force
@@ -181,6 +284,7 @@ try {
         $lines=@($raw -split '\r?\n' | Where-Object {$_ -notmatch '^\s*cpu_mode\s*='})
         [IO.File]::WriteAllText($newConfig,($lines -join "`r`n").TrimEnd()+"`r`ncpu_mode=$CpuMode`r`n",[Text.UTF8Encoding]::new($false))
     }
+    if($renameChanged){Write-DisplayName $newConfig $desiredName}
     foreach($m in $hashes.Keys){
         Copy-Item -LiteralPath (Join-Path $payload "modules\$m") -Destination (Join-Path $dest "modules\$m") -Force
         if((Get-FileHash -LiteralPath (Join-Path $dest "modules\$m") -Algorithm SHA256).Hash -ne $hashes[$m]){throw "Staged module mismatch: $m"}
@@ -222,7 +326,7 @@ try {
         if($legacy -and ((Service $legacyName).State -ne 'Stopped' -or (Service $legacyName).StartMode -ne 'Disabled')){throw 'Legacy provider not stopped and disabled.'}
         Start-Checked $name $new
         Set-Mode $name 'Auto'
-        if((Service).StartMode -ne 'Auto' -or (Service).State -ne 'Running'){throw 'New service not running automatically.'}
+        Assert-ImmediateAutomatic $name
         $receipt.Status='NewVerified'
     }catch{
         $failure=$_

@@ -60,9 +60,10 @@ pub fn log(s:&str){
 pub struct Config{
     pub interval:Duration,pub efficiency_mode:bool,pub cpu_mode:Mode,pub nvml_fallback:bool,pub hid:bool,
     pub mini_ipmi:bool,pub enroll:bool,pub pipe:bool,pub network_alias:Option<String>,
+    pub multicast:crate::multicast::Settings,pub display_name:Option<String>,
 }
 impl Default for Config{
-    fn default()->Self{Self{interval:Duration::from_secs(1),efficiency_mode:true,cpu_mode:Mode::Auto,nvml_fallback:true,hid:true,mini_ipmi:true,enroll:false,pipe:true,network_alias:None}}
+    fn default()->Self{Self{interval:Duration::from_secs(1),efficiency_mode:true,cpu_mode:Mode::Auto,nvml_fallback:true,hid:true,mini_ipmi:true,enroll:false,pipe:true,network_alias:None,display_name:None,multicast:crate::multicast::Settings::default()}}
 }
 impl Config{
     fn load()->Result<Self,String>{
@@ -85,6 +86,11 @@ impl Config{
                 "mini_ipmi"=>c.mini_ipmi=boolean()?,
                 "mini_ipmi_enroll"=>c.enroll=boolean()?,
                 "legacy_pipe"=>c.pipe=boolean()?,
+                "multicast_enabled"=>c.multicast.enabled=boolean()?,
+                "multicast_address"=>c.multicast.group=crate::multicast::parse_group(v)?,
+                "multicast_port"=>c.multicast.port=crate::multicast::parse_port(v)?,
+                "multicast_interface"=>c.multicast.interface=crate::multicast::parse_interface(v)?,
+                "display_name"=>c.display_name=crate::protocol::parse_display_name(v)?,
                 "network_alias"=>c.network_alias=(!v.is_empty()).then(||v.to_owned()),
                 _=>return Err(format!("Unknown service setting: {k}")),
             }
@@ -251,6 +257,12 @@ fn run(config:Config)->Result<(),String>{
     if config.hid {let (c,s,notify)=(config.clone(),shared.clone(),notifications.hid_active());workers.push(thread::spawn(move||crate::usb::hid_worker(c,s,notify)));}
     if config.mini_ipmi{let(c,s,notify)=(config.clone(),shared.clone(),notifications.com_active());workers.push(thread::spawn(move||crate::usb::serial_worker(c,s,notify)));}
     if SERVICE.load(Ordering::Relaxed){status(4,0);}
+    let mut multicast=if config.multicast.enabled{
+        match crate::multicast::Publisher::new(&config.multicast,config.display_name.as_deref()){
+            Ok(p)=>{log("Multicast output enabled: unauthenticated local telemetry, TTL 1");Some(p)},
+            Err(e)=>{log(&format!("Multicast disabled: {e}"));None}
+        }
+    }else{None};
     let mut sampler=None;let mut gen=generation();
     let mut last_poll=Instant::now();let mut demand_at=Instant::now();let mut report_at=Instant::now();
     let mut error=None;
@@ -258,12 +270,12 @@ fn run(config:Config)->Result<(),String>{
         let sample_token=SAMPLE.token();
         if last_poll.elapsed()>Duration::from_secs(15){GEN.fetch_add(1,Ordering::AcqRel);lifecycle_changed();}
         if gen!=generation(){
-            gen=generation();sampler=None;shared.clear();log("Power/resume or long scheduling gap: resetting sensor baselines");
+            gen=generation();sampler=None;shared.clear();if let Some(p)=&mut multicast{p.reset_socket();}log("Power/resume or long scheduling gap: resetting sensor baselines");
         }
         last_poll=Instant::now();
         if suspended(){sampler=None;shared.clear();pause(config.interval);continue;}
         if workers.iter().any(thread::JoinHandle::is_finished){error=Some("A telemetry worker exited unexpectedly".to_string());break;}
-        if shared.demanded(){
+        if shared.demanded()||multicast.is_some(){
             demand_at=Instant::now();
             if sampler.is_none(){match Sampler::new(config.clone()){Ok(s)=>sampler=Some(s),Err(e)=>{error=Some(e);break;}}}
             if let Some(s)=&mut sampler{
@@ -272,6 +284,10 @@ fn run(config:Config)->Result<(),String>{
                     log(&format!("CPU {:?}% {:?} C | GPU {:?}% {:?} C | RAM {:?} GiB | VRAM {:?} GiB | down/up {:?}/{:?} MiB/s | {}",sample.cpu_load,sample.cpu_temp,sample.gpu_load,sample.gpu_temp,sample.ram,sample.vram,sample.down,sample.up,crate::win::own_memory()));
                 }
                 if gen==generation()&&!suspended(){
+                    if let Some(p)=&mut multicast {
+                        let utc=SystemTime::now().duration_since(UNIX_EPOCH).ok().and_then(|v|u64::try_from(v.as_millis()).ok());
+                        if let Some(msg)=p.send(&sample,shared.cables(),utc){log(&msg);}
+                    }
                     *shared.latest.lock().unwrap()=Some((Instant::now(),gen,sample));
                     shared.latest_sequence.fetch_add(1,Ordering::Release);
                     SNAPSHOT.notify();HID_WAKE.notify();
@@ -281,12 +297,13 @@ fn run(config:Config)->Result<(),String>{
         if report_at.elapsed()>=Duration::from_secs(60){
             log(&format!("health: HID={}, Mini-IPMI={}, sampler={}, {}",shared.hid.load(Ordering::Relaxed),shared.serial.load(Ordering::Relaxed),sampler.is_some(),crate::win::own_memory()));
             if let Some(s)=shared.latest(){log(protocol_health(&s).as_str());}
+            if let Some(p)=&multicast{log(&format!("multicast: sent={} failed={}",p.sent,p.failed));}
             report_at=Instant::now();
         }
         // No hardware or recent pipe demand: no periodic sample is needed.
         // Keep the watchdog tick below its 15s scheduling-gap threshold.
         // A new verified device or first GET wakes this wait immediately.
-        let delay=if shared.demanded(){config.interval}else{Duration::from_secs(10)};
+        let delay=if shared.demanded()||multicast.is_some(){config.interval}else{Duration::from_secs(10)};
         if !stopping(){SAMPLE.wait(sample_token,delay);}
     }
     stop();shared.clear();drop(sampler);drop(notifications);

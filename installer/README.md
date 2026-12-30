@@ -25,6 +25,10 @@ The build script refuses to package any missing/bad executable or driver module,
 
 Do not distribute an installer binary unless it has been compiled and tested on Windows, includes the official licence notices, and is signed if required by your release policy. See [`THIRD_PARTY.md`](THIRD_PARTY.md).
 
+## PC display name
+
+Setup offers a friendly display name, prefilled with the Windows computer name or the previously configured name. Blank uses the Windows name automatically; spaces become hyphens. The name is shared across USB HID and Wi-Fi multicast. An unchanged name preserves configuration. Silent setup retains it unless /DISPLAYNAME=Gaming-PC or /USEWINDOWSNAME is explicitly supplied. A newer shared service is never downgraded by the EmojiPad installer; use the newer service installer to change its name.
+
 ## Build on GitHub Actions
 
 The workflow `.github/workflows/build-sensor-service.yml` has a manual **Run workflow** action and also runs on `sensor-v*` tags. It uses a GitHub-hosted Windows runner to build the service from source and compile the Inno Setup `.exe`, then uploads it as a downloadable **Actions artifact**. It does **not** upload to GitHub Releases automatically or sign the binary.

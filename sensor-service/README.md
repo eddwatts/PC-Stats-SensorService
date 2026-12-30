@@ -1,8 +1,8 @@
-# PC Stats Sensor Service 0.3.10
+# PC Stats Sensor Service 0.3.13
 
 **Windows x64 native Rust service** for PC Stats Display, PC Mini IPMI, and compatible EmojiPad devices. The standalone Windows service is **`PCStatsSensorService`**. It uses the existing EmojiPad-compatible USB and pipe protocols. Its installer refuses to coexist with an existing `EmojiPadSensorService` installation to prevent competing providers.
 
-This repository packages the current v0.3.10 Rust source without an older service binary. It has no external Rust crate dependencies in its `Cargo.toml`; it uses Windows APIs and optional official PawnIO modules for CPU temperatures. Unsupported sensor values remain unavailable instead of being fabricated.
+This repository packages the current v0.3.13 Rust source without an older service binary. It has no external Rust crate dependencies in its `Cargo.toml`; it uses Windows APIs and optional official PawnIO modules for CPU temperatures. Unsupported sensor values remain unavailable instead of being fabricated.
 
 ## Build on Windows
 
@@ -23,3 +23,5 @@ The installer handles service registration, startup, upgrades and rollback. The 
 Config: [`service.conf`](service.conf). The two binary modules in [`modules`](modules/) are verified unchanged upstream PawnIO Modules 0.2.11; they are **not** a substitute for the official optional signed PawnIO driver. See [`../installer/THIRD_PARTY.md`](../installer/THIRD_PARTY.md) for licensing and verification.
 
 Historical exploratory notes have been removed from the release package; use the versioned release notes and current README for build and protocol information.
+
+See [multicast setup](../MULTICAST.md) for the default-on UDP telemetry and opt-out instructions.

@@ -11,6 +11,21 @@ runtime=read(svc+"src/runtime.rs")
 win=read(svc+"src/win.rs")
 conf=dict(line.split("=",1) for line in read(svc+"service.conf").splitlines() if line and not line.startswith("#"))
 assert conf["interval_ms"]=="1000" and conf["efficiency_mode"]=="true"
+assert conf["multicast_enabled"]=="true"
+assert conf["multicast_address"]=="239.255.77.77" and conf["multicast_port"]=="47777"
+multicast=read(svc+"src/multicast.rs")
+assert "Self{enabled:true,group:GROUP,port:PORT,interface:None}" in multicast
+assert "multicast:crate::multicast::Settings::default()" in runtime
+assert '"multicast_enabled"=>c.multicast.enabled=boolean()?' in runtime
+assert "ID.get_or_init(read_machine_id).clone()" in multicast
+usb=read(svc+"src/usb.rs")
+protocol=read(svc+"src/protocol.rs")
+assert "protocol::machine_capability(&cap)" in usb
+assert "crate::multicast::machine_id()" in usb
+assert "protocol::machine_id_packets(id,packet[4],self.connection)" in usb
+assert usb.index("protocol::machine_id_packets(id,packet[4],self.connection)") < usb.index("HidD_SetFeature(self.h.0,packet.as_ptr(),17)")
+assert "p[11]==b'M'&&p[12]==1" in protocol
+
 assert "interval:Duration::from_secs(1),efficiency_mode:true" in runtime
 assert '"efficiency_mode"=>c.efficiency_mode=boolean()?' in runtime
 assert "1000..=3000" in runtime
@@ -29,7 +44,7 @@ assert "control_mask:mask,state_mask:mask" in win
 assert "request unavailable: {err}; continuing" in win
 assert "SetProcessAffinityMask" not in win and "SetThreadAffinityMask" not in win
 assert ".filter(|(t,_)|t.elapsed()<Duration::from_secs(5))" in runtime
-assert "if shared.demanded(){config.interval}else{Duration::from_secs(10)}" in runtime
+assert "if shared.demanded()||multicast.is_some(){config.interval}else{Duration::from_secs(10)}" in runtime
 assert "Same-File $sourceConfig $newConfig" in read("installer/Manage-Install.ps1")
 assert "Check-Existing $old" in read("installer/Manage-Install.ps1")
 assert 'const NAME:&str="PCStatsSensorService";' in runtime

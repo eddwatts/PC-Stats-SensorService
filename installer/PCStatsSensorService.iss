@@ -30,6 +30,7 @@ CloseApplications=no
 RestartApplications=no
 UsePreviousAppDir=no
 SetupMutex=Global\PCStatsSensorServiceInstaller_v1
+DisableWelcomePage=no
 SetupLogging=yes
 UninstallLogging=yes
 
@@ -63,10 +64,17 @@ var
   PawnRestart: Boolean;
   LegacyApproved: Boolean;
   ManagerDetail: String;
+  NamePage: TInputQueryWizardPage;
+  NameQueryOk, NameRequested, NameNewer: Boolean;
+  SavedDisplayName, InitialDisplayName, SelectedDisplayName: String;
+
 
 procedure ManagerLog(const S: String; const Error, FirstLine: Boolean);
 begin
   Log(S);
+  if Pos('PCSTATS_DISPLAY_NAME:', S) = 1 then
+    SavedDisplayName := Trim(Copy(S, Length('PCSTATS_DISPLAY_NAME:') + 1, 100));
+
   if Pos('PCSTATS_ERROR: ', S) = 1 then
     ManagerDetail := Copy(S, Length('PCSTATS_ERROR: ') + 1, 1500);
 end;
@@ -76,6 +84,7 @@ var
   ShellPath, Arguments: String;
 begin
   ManagerDetail := '';
+  SavedDisplayName := '';
   ExitCode := -1;
   ShellPath := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
   Arguments := '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + Script + '" ' + Params;
@@ -109,6 +118,108 @@ begin
     end;
 end;
 
+function NormalizeDisplayName(const Value: String; var Name: String): Boolean;
+var I: Integer; C: Char; AlphaNum: Boolean;
+begin
+  Result := False;
+  Name := Trim(Value);
+  if Length(Name) > 36 then exit;
+  for I := 1 to Length(Name) do
+  begin
+    C := Name[I];
+    if C = ' ' then C := '-';
+    AlphaNum := ((C >= 'A') and (C <= 'Z')) or ((C >= 'a') and (C <= 'z')) or
+      ((C >= '0') and (C <= '9'));
+    if (I = 1) and not AlphaNum then exit;
+    if not AlphaNum and (C <> '-') and (C <> '_') then exit;
+    Name[I] := C;
+  end;
+  Result := True;
+end;
+
+procedure CreateNamePage();
+begin
+  NamePage := CreateInputQueryPage(wpWelcome, 'PC display name',
+    'Choose how this computer appears on your status displays',
+    'Use the default Windows computer name or enter a friendly name. Spaces become hyphens. Leave blank to use the Windows computer name automatically.');
+  NamePage.Add('Display name:', False);
+  if not NormalizeDisplayName(GetEnv('COMPUTERNAME'), InitialDisplayName) then
+    InitialDisplayName := 'PC';
+  if InitialDisplayName = '' then InitialDisplayName := 'PC';
+  NamePage.Values[0] := InitialDisplayName;
+end;
+
+function ReadNamePage(): Boolean;
+begin
+  Result := NormalizeDisplayName(NamePage.Values[0], SelectedDisplayName);
+  if Result then
+  begin
+    NamePage.Values[0] := SelectedDisplayName;
+    NameRequested := SelectedDisplayName <> InitialDisplayName;
+  end;
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+begin
+  Result := True;
+  if CurPageID = NamePage.ID then
+  begin
+    Result := ReadNamePage();
+    if not Result then
+      MsgBox('Enter up to 36 letters, numbers, spaces, hyphens or underscores, starting with a letter or number. Blank uses the Windows name.', mbError, MB_OK);
+  end;
+end;
+
+procedure InitializeWizard();
+var Code, I: Integer; Arg, Prefix, Parsed: String; ExplicitName: Boolean;
+begin
+  CreateNamePage();
+  NameQueryOk := True;
+  ExplicitName := False;
+  Prefix := '/DISPLAYNAME=';
+  { Nested EmojiPad installs pass a validated explicit override. }
+  for I := 1 to ParamCount do
+  begin
+    Arg := ParamStr(I);
+    if CompareText(Copy(Arg, 1, Length(Prefix)), Prefix) = 0 then
+    begin
+      if ExplicitName then RaiseException('Multiple display name arguments.');
+      if not NormalizeDisplayName(Copy(Arg, Length(Prefix)+1, 200), Parsed) or (Parsed = '') then
+        RaiseException('Invalid /DISPLAYNAME argument.');
+      ExplicitName := True;
+      SelectedDisplayName := Parsed;
+    end
+    else if CompareText(Arg, '/USEWINDOWSNAME') = 0 then
+    begin
+      if ExplicitName then RaiseException('Multiple display name arguments.');
+      ExplicitName := True;
+      SelectedDisplayName := '';
+    end;
+  end;
+  if WizardSilent then
+  begin
+    NameRequested := ExplicitName;
+    exit;
+  end;
+  if ExplicitName then RaiseException('Display name command-line overrides require silent setup.');
+  ExtractTemporaryFile('Manage-Install.ps1');
+  NameQueryOk := Manager(ExpandConstant('{tmp}\Manage-Install.ps1'),
+    '-Mode QueryDisplayName -TargetVersion {#AppVersion}', Code) and (Code = 0);
+  if NameQueryOk and (SavedDisplayName <> '') then
+  begin
+    InitialDisplayName := SavedDisplayName;
+    NamePage.Values[0] := InitialDisplayName;
+  end;
+end;
+
+function NameParams(): String;
+begin
+  Result := '';
+  if NameRequested then
+    if SelectedDisplayName = '' then Result := ' -UseWindowsName'
+    else Result := ' -DisplayName "' + SelectedDisplayName + '"';
+end;
+
 function ServiceParams(): String;
 begin
   Result := ' -TargetVersion {#AppVersion}';
@@ -119,6 +230,17 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 var Code: Integer;
 begin
   Result := '';
+  if not NameQueryOk then
+  begin
+    Result := 'Could not safely read the existing PC display name. Review the setup log.';
+    exit;
+  end;
+  if not WizardSilent then
+    if not ReadNamePage() then
+    begin
+      Result := 'Invalid PC display name.';
+      exit;
+    end;
   if CompareText(ExpandConstant('{app}'), ExpandConstant('{autopf}\PC Stats Sensor Service')) <> 0 then
   begin
     Result := 'A custom install path is not supported. Use the protected Program Files directory.';
@@ -135,7 +257,7 @@ begin
       exit;
     end;
   end;
-  ExtractTemporaryFile('Manage-Install.ps1');
+  if not FileExists(ExpandConstant('{tmp}\Manage-Install.ps1')) then ExtractTemporaryFile('Manage-Install.ps1');
   if not Manager(ExpandConstant('{tmp}\Manage-Install.ps1'), '-Mode Preflight' + ServiceParams(), Code) or (Code <> 0) then
     Result := 'Sensor service installation preflight refused. ' + ManagerDetail;
 end;
@@ -174,7 +296,7 @@ begin
   begin
     CpuMode := PawnMode();
     WizardForm.StatusLabel.Caption := 'Installing the shared PC Stats sensor service...';
-    if not Manager(ExpandConstant('{app}\setup\Manage-Install.ps1'), '-Mode Install -CpuMode ' + CpuMode + ServiceParams(), Code) or (Code <> 0) then
+    if not Manager(ExpandConstant('{app}\setup\Manage-Install.ps1'), '-Mode Install -CpuMode ' + CpuMode + ServiceParams() + NameParams(), Code) or (Code <> 0) then
       RaiseException('Sensor service setup failed. Previous registration was preserved or restored where possible. ' + ManagerDetail);
   end;
 end;

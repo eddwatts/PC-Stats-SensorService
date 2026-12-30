@@ -216,11 +216,63 @@ impl CableLines {
     }
 }
 // Additional feature packets: original E3 numeric telemetry remains untouched.
+// M/1 capability: two E8 chunks precede each E3 sample. Both carry
+// its sequence and the verified HID connection token. Old devices never
+// receive these reports; the 17-byte descriptor remains unchanged.
+pub fn machine_capability(p:&[u8])->bool{extended_capability(p)&&p[11]==b'M'&&p[12]==1}
+pub fn machine_id_packets(id:&str,seq:u8,connection:u32)->Option<[[u8;17];2]>{
+    if id.len()!=32||connection==0{return None}
+    let mut bytes=[0u8;16];
+    for (i,pair) in id.as_bytes().chunks_exact(2).enumerate(){
+        let digit=|b:u8|match b{b'0'..=b'9'=>Some(b-b'0'),b'a'..=b'f'=>Some(b-b'a'+10),_=>None};
+        bytes[i]=(digit(pair[0])?<<4)|digit(pair[1])?;
+    }
+    if bytes.iter().all(|&b|b==0){return None}
+    let mut out=[[0u8;17];2];
+    for (i,p) in out.iter_mut().enumerate(){
+        p[..5].copy_from_slice(&[0x21,0xe8,1,i as u8,seq]);
+        p[5..13].copy_from_slice(&bytes[i*8..i*8+8]);
+        p[13..17].copy_from_slice(&connection.to_le_bytes());
+    }
+    Some(out)
+}
+#[cfg(test)]
+#[test]fn machine_wire(){
+    let id="0123456789abcdef0123456789abcdef";
+    let p=machine_id_packets(id,7,0x12345678).unwrap();
+    assert_eq!(p[0],[33,232,1,0,7,1,35,69,103,137,171,205,239,120,86,52,18]);
+    assert_eq!(p[1][3],1);
+    assert!(machine_id_packets("00000000000000000000000000000000",7,1).is_none());
+    let cap=[33,227,1,69,80,84,77,b'N',1,b'X',1,b'M',1,0,0,0,0];
+    assert!(machine_capability(&cap));
+    assert!(!machine_capability(&[33,227,1,69,80,84,77,b'N',1,b'X',1,0,0,0,0,0,0]));
+}
 pub fn extended_capability(p:&[u8])->bool{identity_capability(p)&&p[9]==b'X'&&p[10]==1}
 pub fn hostname()->String {
     let name=std::env::var("COMPUTERNAME").unwrap_or_default();
     let clean:String=name.chars().filter(|c|c.is_ascii_alphanumeric()||matches!(c,'-'|'_')).take(36).collect();
     clean // empty hostname means the display keeps its PC STATUS fallback
+}
+pub fn parse_display_name(value:&str)->Result<Option<String>,String>{
+    if value.is_empty(){return Ok(None)}
+    if value.len()>36||!value.as_bytes()[0].is_ascii_alphanumeric()||
+        !value.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_')){
+        return Err("display_name must be blank or 1..36 ASCII letters, digits, hyphens or underscores, starting with a letter or digit".into())
+    }
+    Ok(Some(value.to_owned()))
+}
+pub fn resolved_display_name(custom:Option<&str>)->String{
+    if let Some(name)=custom{return name.to_owned()}
+    let host=hostname();if host.is_empty(){"PC".into()}else{host}
+}
+#[test]fn friendly_display_name(){
+    assert_eq!(parse_display_name("").unwrap(),None);
+    assert_eq!(parse_display_name("Gaming-PC").unwrap().as_deref(),Some("Gaming-PC"));
+    assert_eq!(resolved_display_name(Some("Gaming-PC")),"Gaming-PC");
+    assert_eq!(&host_packets("Gaming-PC")[0][5..14],b"Gaming-PC");
+    for bad in ["-start","two words","bad/line","é"]{assert!(parse_display_name(bad).is_err());}
+    assert!(parse_display_name(&"a".repeat(36)).is_ok());
+    assert!(parse_display_name(&"a".repeat(37)).is_err());
 }
 pub fn host_packets(host:&str)->Vec<[u8;17]> {
     let name:Vec<u8>=host.bytes().filter(|c|c.is_ascii_alphanumeric()||matches!(*c,b'-'|b'_')).take(36).collect();

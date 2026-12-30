@@ -166,9 +166,9 @@ fn hid_scan()->Result<(Vec<String>,BTreeSet<String>),String>{
         if telemetry&&c.input==0&&c.output==0{paths.push(path);}
     }Ok((paths,pads))
 }
-fn verified_hid(path:&str)->Result<(Handle,bool,bool),String>{
+fn verified_hid(path:&str)->Result<(Handle,bool,bool,bool),String>{
     let h=open(path,0xc0000000,3)?;let mut cap=[0u8;17];cap[0]=0x21;
-    if unsafe{HidD_GetFeature(h.0,cap.as_mut_ptr(),17)}!=0&&protocol::capability(&cap){Ok((h,protocol::identity_capability(&cap),protocol::extended_capability(&cap)))}
+    if unsafe{HidD_GetFeature(h.0,cap.as_mut_ptr(),17)}!=0&&protocol::capability(&cap){Ok((h,protocol::identity_capability(&cap),protocol::extended_capability(&cap),protocol::machine_capability(&cap)))}
     else{Err("HID feature signature missing".into())}
 }
 fn reg_string(key:Raw,name:&str)->Result<Option<String>,String>{
@@ -272,12 +272,19 @@ fn write(h:&Handle,s:&str)->Result<(),String>{
 // independently verified endpoints. No extra sensor queries or USB workers.
 const MAX_HID_DISPLAYS:usize=8;
 struct HidDisplay{
-    path:String,h:Handle,identity_supported:bool,extra_supported:bool,
+    path:String,h:Handle,identity_supported:bool,extra_supported:bool,machine_supported:bool,connection:u32,
     next_host:Instant,next_clock:Instant,host_retry:Instant,
     last_names:Option<[protocol::Identity;2]>,next_names:Instant,retry_names:Instant,
 }
 impl HidDisplay{
-    fn send(&mut self,packet:&[u8;17],names:Option<[protocol::Identity;2]>,cables:Option<protocol::CableReadings>,seq:u8)->bool{
+    fn send(&mut self,packet:&[u8;17],names:Option<[protocol::Identity;2]>,cables:Option<protocol::CableReadings>,seq:u8,machine_id:Option<&str>,display_name:&str)->bool{
+        if self.machine_supported {
+            if let Some(chunks)=machine_id.and_then(|id|protocol::machine_id_packets(id,packet[4],self.connection)){
+                // Identity precedes E3 and is consumed once; missing or partial
+                // chunks never authorize recording under a stale PC identity.
+                for chunk in chunks{if unsafe{HidD_SetFeature(self.h.0,chunk.as_ptr(),17)}==0{break;}}
+            }
+        }
         if unsafe{HidD_SetFeature(self.h.0,packet.as_ptr(),17)}==0{return false;}
         if self.identity_supported{
             if let Some(names)=names{
@@ -306,7 +313,7 @@ impl HidDisplay{
             let now=Instant::now();
             if now>=self.host_retry && now>=self.next_host {
                 let mut good=true;
-                for p in protocol::host_packets(&protocol::hostname()){
+                for p in protocol::host_packets(display_name){
                     if unsafe{HidD_SetFeature(self.h.0,p.as_ptr(),17)}==0 {good=false;break;}
                 }
                 if good{self.next_host=now+Duration::from_secs(60);}
@@ -326,7 +333,11 @@ impl HidDisplay{
     }
 }
 pub fn hid_worker(config:Config,shared:Arc<Shared>,notified:bool){
+    let display_name=protocol::resolved_display_name(config.display_name.as_deref());
     let mut seq=0u8;
+    let machine_id=match crate::multicast::machine_id(){Ok(id)=>Some(id),Err(e)=>{runtime::log(&format!("USB machine identity unavailable: {e}"));None}};
+    // A new handle triggers one automatic display selection, not every sample.
+    let mut connection=SystemTime::now().duration_since(UNIX_EPOCH).map(|d|d.as_nanos() as u32).unwrap_or(1);
     let mut connected:Vec<HidDisplay>=Vec::new();
     let mut next_scan=Instant::now();let mut gen=runtime::generation();
     let mut scanned_token=runtime::usb_token();let mut last_sent_sequence=0u64;let mut force_send=true;
@@ -348,10 +359,11 @@ pub fn hid_worker(config:Config,shared:Arc<Shared>,notified:bool){
                 for p in paths {
                     if connected.len()>=MAX_HID_DISPLAYS{break;}
                     if connected.iter().any(|d|d.path==p){continue;}
-                    if let Ok((h,identity_supported,extra_supported))=verified_hid(&p){
+                    if let Ok((h,identity_supported,extra_supported,machine_supported))=verified_hid(&p){
                         let now=Instant::now();
                         runtime::log(&format!("EmojiPad HID verified (identity={identity_supported}): {p}"));
-                        connected.push(HidDisplay{path:p,h,identity_supported,extra_supported,
+                        connection=connection.wrapping_add(1).max(1);
+                        connected.push(HidDisplay{path:p,h,identity_supported,extra_supported,machine_supported,connection,
                             last_names:None,next_names:now,retry_names:now,
                             next_host:now,next_clock:now,host_retry:now});
                         force_send=true;
@@ -373,7 +385,7 @@ pub fn hid_worker(config:Config,shared:Arc<Shared>,notified:bool){
                 let cables=shared.cables();
                 let names=connected.iter().any(|d|d.identity_supported).then(||protocol::identities(&s));
                 let before=connected.len();
-                connected.retain_mut(|d|d.send(&packet,names,cables,seq));
+                connected.retain_mut(|d|d.send(&packet,names,cables,seq,machine_id.as_deref(),&display_name));
                 if before!=connected.len(){
                     runtime::log("EmojiPad HID write failed; reconnecting affected display");
                     shared.set_hid(!connected.is_empty());next_scan=Instant::now()+config.interval;
