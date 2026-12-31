@@ -12,9 +12,11 @@ Install Rust 1.85+ MSVC (`x86_64-pc-windows-msvc`), the corresponding Visual Stu
 .\installer\Build-Installer.ps1
 ```
 
-Optional: add `-IncludePawnIO` to download/package the official **unchanged** PawnIO 2.2.0 installer for a **user-selected optional** setup task (hash verified). Or supply your local verified installer via `-PawnIOInstaller C:\path\PawnIO_setup.exe`. Without it, core telemetry still works but CPU temperature may be unavailable.
+The standard build includes the official **unchanged** PawnIO 2.2.0 installer (SHA-256 checked on download, staging and before execution). `-IncludePawnIO` remains accepted for previous build commands. Use `-NoPawnIO` for a package without the driver installer, or supply a local verified vendor installer via `-PawnIOInstaller C:\path\PawnIO_setup.exe`. Build-time inputs are mutually exclusive with `-NoPawnIO`.
 
-The build script refuses to package any missing/bad executable or driver module, and verifies the expected source package version. Compilation generates `output/PC-Stats-SensorService-Setup-0.3.10-win-x64.exe` and its SHA-256 file. Cargo.toml sets the version. Existing canonical services are never downgraded.
+At install time the CPU temperature task is optional and unchecked, also on upgrades. Setup offers it only interactively and only if neither the PawnIO service registration nor the official Program Files DLL is present. A partial installation is treated as existing; repair it separately with the official installer rather than overwriting a shared driver. Setup checks again before running the driver installer. Declining, a checksum error or unsuccessful installation leaves the core telemetry service available; a new driver-free install uses native mode. Upgrades retain existing CPU mode, display name and other settings. A confirmed newly installed driver, or a confirmed restart-required result, can explicitly switch a previously native configuration to automatic CPU monitoring using the existing inactive-slot transaction and rollback. No driver is installed by unattended setup; EmojiPad owns its explicit driver task and passes only the confirmed CPU-mode request to the nested driver-free service installer. Setup reports any required restart; it never removes the shared driver.
+
+The build script refuses to package any missing/bad executable or driver module, and verifies the expected source package version. Compilation generates `output/PC-Stats-SensorService-Setup-0.3.15-win-x64.exe` and its SHA-256 file. Cargo.toml sets the version. Existing canonical services are never downgraded.
 
 ## Upgrade and coexistence
 
@@ -33,4 +35,4 @@ Setup offers a friendly display name, prefilled with the Windows computer name o
 
 The workflow `.github/workflows/build-sensor-service.yml` has a manual **Run workflow** action and also runs on `sensor-v*` tags. It uses a GitHub-hosted Windows runner to build the service from source and compile the Inno Setup `.exe`, then uploads it as a downloadable **Actions artifact**. It does **not** upload to GitHub Releases automatically or sign the binary.
 
-For an optional PawnIO-installation checkbox, build locally with `-IncludePawnIO` after checking the pinned official installer and third-party licensing; the default CI build intentionally does not bundle a driver installer.
+The default CI build now includes the same checksum-pinned official PawnIO installer. A failed vendor download or hash verification fails the build rather than silently generating a driver-free artifact. Use `-NoPawnIO` explicitly for a driver-free local build. Check the vendor signature and third-party licensing before distribution.

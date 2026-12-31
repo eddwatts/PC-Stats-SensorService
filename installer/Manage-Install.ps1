@@ -3,7 +3,8 @@
 param(
     [Parameter(Mandatory=$true)][ValidateSet('Preflight','Install','QueryDisplayName','UninstallPreflight','Uninstall')][string]$Mode,
     [ValidateSet('auto','native')][string]$CpuMode='auto',
-    [string]$TargetVersion='0.3.13',
+    [switch]$EnablePawnIO,
+    [string]$TargetVersion='0.3.15',
     [switch]$AllowLegacyMigration,
     [ValidatePattern('\A[A-Za-z0-9][A-Za-z0-9_-]{0,35}\z')][string]$DisplayName,
     [switch]$UseWindowsName
@@ -11,6 +12,7 @@ param(
 $ErrorActionPreference='Stop'
 try {
     if($PSBoundParameters.ContainsKey('DisplayName') -and $UseWindowsName){throw 'Choose either DisplayName or UseWindowsName.'}
+    if($EnablePawnIO -and ($Mode -ne 'Install' -or $CpuMode -ne 'auto')){throw 'EnablePawnIO requires Install and automatic CPU mode.'}
     $renameRequested=$PSBoundParameters.ContainsKey('DisplayName') -or $UseWindowsName
     $desiredName=if($UseWindowsName){''}else{$DisplayName}
     $principal=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
@@ -239,12 +241,20 @@ try {
     if((Get-Item -LiteralPath $sourceConfig).Length -gt 16384){throw 'Configuration too large.'}
     $renameChanged=$false
     if($renameRequested){$existing=Read-DisplayName $sourceConfig;$renameChanged=(-not $existing.Present -or $existing.Value -cne $desiredName)}
+    $cpuModeChanged=$false
+    if($EnablePawnIO -and $preserve){
+        $raw=[IO.File]::ReadAllText($sourceConfig)
+        $modes=[regex]::Matches($raw,'(?im)^[ 	]*cpu_mode[ 	]*=[ 	]*([^\r\n]*)')
+        # No key defaults to auto. An explicit native setting only changes
+        # after the user selected driver installation and setup confirmed it.
+        if($modes.Count){$cpuModeChanged=($modes[$modes.Count-1].Groups[1].Value.Trim() -ieq 'native')}
+    }
     $hashes=@{'AMDFamily17.bin'='DAE74615761B78BDF064DFB3E136252DDCC6FC727D88F14738D0E5800D427A91';'IntelMSR.bin'='D6ED85D65AB17A22F813EF98207D6D537155EE2DED5976A21CB48413C9B92E5F'}
     foreach($m in $hashes.Keys){if((Get-FileHash -LiteralPath (Join-Path $payload "modules\$m") -Algorithm SHA256).Hash -ne $hashes[$m]){throw "Bad module: $m"}}
     if($old -and $old.State -eq 'Running' -and $preserve){
         $same=Same-File $sourceExe (Join-Path $prior $exeName)
         foreach($m in $hashes.Keys){$same=$same -and (Same-File (Join-Path $payload "modules\$m") (Join-Path $prior "modules\$m"))}
-        if($same -and -not $renameChanged){
+        if($same -and -not $renameChanged -and -not $cpuModeChanged){
             # Repair startup policy in place, without interrupting telemetry.
             Assert-Same $old (Service)
             $previousDelay=Delayed $name
@@ -283,6 +293,13 @@ try {
         $raw=[IO.File]::ReadAllText($sourceConfig)
         $lines=@($raw -split '\r?\n' | Where-Object {$_ -notmatch '^\s*cpu_mode\s*='})
         [IO.File]::WriteAllText($newConfig,($lines -join "`r`n").TrimEnd()+"`r`ncpu_mode=$CpuMode`r`n",[Text.UTF8Encoding]::new($false))
+    }
+    if($cpuModeChanged){
+        $raw=[IO.File]::ReadAllText($newConfig)
+        $updated=[regex]::Replace($raw,'(?im)^[ 	]*cpu_mode[ 	]*=[^\r\n]*','cpu_mode=auto')
+        if([Text.Encoding]::UTF8.GetByteCount($updated) -gt 16384){throw 'Updated config too large.'}
+        [IO.File]::WriteAllText($newConfig,$updated,[Text.UTF8Encoding]::new($false))
+        if([IO.File]::ReadAllText($newConfig) -cne $updated){throw 'CPU mode write verification failed.'}
     }
     if($renameChanged){Write-DisplayName $newConfig $desiredName}
     foreach($m in $hashes.Keys){

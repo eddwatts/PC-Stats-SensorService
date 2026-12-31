@@ -10,7 +10,7 @@ verify=s[s.index('    function Assert-ImmediateAutomatic('):s.index('    functio
 assert "$current.StartMode -ne 'Auto'" in verify
 assert "$current.State -ne 'Running'" in verify
 assert '$null -ne $delay -and $delay -ne 0' in verify
-repair=s[s.index('        if($same -and -not $renameChanged){'):s.index('    Ordinary $dest;')]
+repair=s[s.index('        if($same -and -not $renameChanged -and -not $cpuModeChanged){'):s.index('    Ordinary $dest;')]
 assert "Set-Mode $name 'Auto'" in repair
 assert "Assert-ImmediateAutomatic $name" in repair
 assert "Restore-Mode $old $previousDelay" in repair

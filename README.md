@@ -4,7 +4,7 @@
 
 [Releases](https://github.com/eddwatts/PC-Stats-SensorService/releases) · [Build/release instructions](RELEASING.md) · [Legacy migration guide](installer/MIGRATION.md)
 
-> **Current development version: 0.3.13.** This repository is the canonical source and installer. Windows service and executable: `PCStatsSensorService` / `PCStatsSensorService.exe`. Consumer projects pin the canonical release; they no longer need three copies of the service.
+> **Current development version: 0.3.15.** This repository is the canonical source and installer. Windows service and executable: `PCStatsSensorService` / `PCStatsSensorService.exe`. Consumer projects pin the canonical release; they no longer need three copies of the service.
 
 ## Supported devices
 
@@ -36,7 +36,17 @@ flowchart LR
 - Idle handling when no consumers are active, releasing sampler handles after an idle period, and reconnect handling for verified USB devices.
 - No external Rust crate dependencies in the service manifest; Windows APIs and optional official low-level sensor components.
 
-## Multicast telemetry (0.3.13)
+## Extended multicast (0.3.14; unchanged in 0.3.15)
+
+An optional/default-on extended stream on adjacent UDP port **47778** shares
+the existing machine ID. Existing USB/HID/pipe and multicast v1 traffic are
+unchanged. Additional CPU, GPU, system, storage, network, power and hardware
+inventory data uses existing readings or slower native Windows counters.
+No new driver or worker, no inbound listener. See [EXTENDED-MULTICAST.md](EXTENDED-MULTICAST.md)
+for schema, units, controls, performance measurements and Windows soak checklist.
+This is a source release for testing; detailed display pages are a later step.
+
+## Standard multicast telemetry (v1)
 
 Optional local IPv4 UDP output shares the same packet destination **239.255.77.77:47777** for every PC. Enabled by default (including upgrades with no multicast setting); set multicast_enabled=false to opt out. Existing explicit settings are preserved. The existing USB/serial/pipe transports are unchanged. A stable randomly generated identifier lives in a machine registry key independent of the installer A/B slots; the session and sequence identify service runs and samples. The sender requires no requests and is nonblocking; with multicast enabled the service samples even when no USB device is present.
 
@@ -44,7 +54,7 @@ Since 0.3.12, the service also sends the same persistent ID over capability-nego
 
 See [multicast protocol, configuration and test procedure](MULTICAST.md). No authentication or encryption in protocol v1; use only a trusted local network. The display wireless preview is a separate optional firmware update. Do not publish untested Windows builds.
 
-## Friendly PC name (0.3.13)
+## Friendly PC name (since 0.3.13)
 
 Both the standalone installer and the updated EmojiPad installer offer a PC display name, defaulting to the Windows computer name (or your previously saved custom name). For example, entering Gaming PC saves `display_name=Gaming-PC` in the active service.conf. Leave it blank to fall back to the Windows name automatically. Names use up to 36 ASCII letters, digits, hyphens and underscores, beginning with a letter or digit; the installer converts spaces to hyphens for existing display protocol compatibility.
 
@@ -59,7 +69,7 @@ For a manual change, edit service.conf beside the running service executable (sl
 - Optional NVIDIA NVML fallback only after three missing WDDM temperature samples for the selected NVIDIA GPU.
 - Missing, unsupported or stale readings are unavailable, not invented zero values. Temperature accuracy depends on supported hardware, drivers and operating-system behaviour.
 
-PawnIO is optional, not a prerequisite for the whole service. Only use official signed distributions. Do not disable platform protections to obtain readings. The modules bundled in the build source have upstream checksums and are not a substitute for the official driver. See [third-party notices](installer/THIRD_PARTY.md).
+PawnIO is optional, not a prerequisite for the whole service. As of 0.3.15 the standard standalone and EmojiPad installers bundle the checksum-pinned official driver and offer an unchecked installation task only when neither an existing PawnIO registration nor the official DLL is detected. Unattended installation does not install a driver. Use `-NoPawnIO` when building a driver-free package. Existing driver selection and configuration are preserved on upgrade unless the user explicitly selects and successfully installs a missing driver; that action enables automatic CPU monitoring if previously configured as native. Only use official signed distributions. Do not disable platform protections to obtain readings. The modules bundled in the build source have upstream checksums and are not a substitute for the official driver. See [third-party notices](installer/THIRD_PARTY.md).
 
 ## Install and migrate
 
@@ -123,9 +133,9 @@ Windows x64 developer machine with Rust stable MSVC (crate minimum 1.85), Visual
 .\installer\Build-Installer.ps1
 ```
 
-Installer output: `installer/output/PC-Stats-SensorService-Setup-0.3.13-win-x64.exe` and companion SHA-256 file. The developer-only direct installation script is for fresh installations, not a replacement for the installer migration/upgrade path.
+Installer output: `installer/output/PC-Stats-SensorService-Setup-0.3.15-win-x64.exe` and companion SHA-256 file. The developer-only direct installation script is for fresh installations, not a replacement for the installer migration/upgrade path.
 
-Consumers use a `sensor-service.version` pin and resolve the exact `sensor-v0.3.13` release tag. A clean local checkout at that tag can be provided to the consumer build. Do not copy source folders into the other repositories. On subsequent changes, bump the version, update consumer pins only when the canonical release is ready, and never move an existing release tag.
+Consumers use a `sensor-service.version` pin and resolve the exact `sensor-v0.3.15` release tag. A clean local checkout at that tag can be provided to the consumer build. Do not copy source folders into the other repositories. On subsequent changes, bump the version, update consumer pins only when the canonical release is ready, and never move an existing release tag.
 
 See [releasing](RELEASING.md) and [service source documentation](sensor-service/README.md). Test the exact installer artifact before creating the GitHub Release. Commit source independently of installer payloads; never publish private service configuration, device enrolment information, logs or credentials.
 

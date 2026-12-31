@@ -14,7 +14,7 @@ assert conf["interval_ms"]=="1000" and conf["efficiency_mode"]=="true"
 assert conf["multicast_enabled"]=="true"
 assert conf["multicast_address"]=="239.255.77.77" and conf["multicast_port"]=="47777"
 multicast=read(svc+"src/multicast.rs")
-assert "Self{enabled:true,group:GROUP,port:PORT,interface:None}" in multicast
+assert "Self{enabled:true,group:GROUP,port:PORT,interface:None,extended:true,disk_capacity:true}" in multicast
 assert "multicast:crate::multicast::Settings::default()" in runtime
 assert '"multicast_enabled"=>c.multicast.enabled=boolean()?' in runtime
 assert "ID.get_or_init(read_machine_id).clone()" in multicast

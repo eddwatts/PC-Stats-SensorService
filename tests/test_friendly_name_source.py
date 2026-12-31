@@ -18,5 +18,5 @@ stage=m[m.index("    Ordinary $dest;"):]
 assert stage.index("Same-File $sourceConfig $newConfig") < stage.index("Write-DisplayName $newConfig $desiredName") < stage.index("Assert-Same $old (Service)")
 assert '$same -and -not $renameChanged' in m
 assert 'QueryDisplayName' in m and 'PCSTATS_DISPLAY_NAME:' in m
-assert 'NameRequested := ExplicitName' in i and 'NameParams(), Code' in i
+assert 'NameRequested := ExplicitName' in i and 'NameParams() + PawnArgs, Code' in i
 print("Friendly name source, transport identity and staged config checks passed.")

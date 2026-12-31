@@ -36,7 +36,7 @@ UninstallLogging=yes
 
 #ifdef IncludePawnIO
 [Tasks]
-Name: "pawnio"; Description: "Install optional official signed PawnIO 2.2.0 CPU-temperature driver"; GroupDescription: "Optional driver:"; Flags: unchecked
+Name: "pawnio"; Description: "Install optional official signed PawnIO 2.2.0 CPU-temperature driver"; GroupDescription: "Optional driver:"; Flags: unchecked checkedonce; Check: OfferPawnIO
 #endif
 
 [Files]
@@ -61,7 +61,7 @@ Name: "{group}\Installation guide"; Filename: "{app}\setup\README.md"
 
 [Code]
 var
-  PawnRestart: Boolean;
+  PawnRestart, PawnEnable: Boolean;
   LegacyApproved: Boolean;
   ManagerDetail: String;
   NamePage: TInputQueryWizardPage;
@@ -116,6 +116,29 @@ begin
       Result := True;
       exit;
     end;
+end;
+
+
+{ Protect existing shared PawnIO installations, including incomplete ones.
+  The task is only offered interactively when both indicators are absent.
+  Recheck at execution time in case another setup installed it meanwhile. }
+function PawnIOPresent(): Boolean;
+begin
+  Result := RegKeyExists(HKLM64, 'SYSTEM\CurrentControlSet\Services\PawnIO') or
+    FileExists(ExpandConstant('{autopf}\PawnIO\PawnIOLib.dll'));
+end;
+
+function OfferPawnIO(): Boolean;
+begin
+  Result := not WizardSilent and not PawnIOPresent();
+end;
+
+function PawnIOChosen(): Boolean;
+begin
+  Result := False;
+#ifdef IncludePawnIO
+  Result := OfferPawnIO() and WizardIsTaskSelected('pawnio');
+#endif
 end;
 
 function NormalizeDisplayName(const Value: String; var Name: String): Boolean;
@@ -230,6 +253,11 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 var Code: Integer;
 begin
   Result := '';
+  if HasParam('/ENABLEPAWNIO') and (not WizardSilent or HasParam('/CPUMODE=NATIVE')) then
+  begin
+    Result := 'Invalid PawnIO setup arguments.';
+    exit;
+  end;
   if not NameQueryOk then
   begin
     Result := 'Could not safely read the existing PC display name. Review the setup log.';
@@ -265,38 +293,80 @@ end;
 function PawnMode(): String;
 var FileName: String; Code: Integer;
 begin
-  Result := 'auto';
-  if HasParam('/CPUMODE=NATIVE') then
+  Result := 'native';
+  PawnEnable := False;
+  { Nested EmojiPad has already handled its driver's verified installation.
+    Do not offer or run it again. Native is an explicit driver-free request. }
+  if HasParam('/CPUMODE=NATIVE') then exit;
+  if HasParam('/ENABLEPAWNIO') then
   begin
-    Result := 'native';
+    if not WizardSilent then RaiseException('/ENABLEPAWNIO is reserved for silent setup.');
+    PawnEnable := True;
+    Result := 'auto';
+    exit;
+  end;
+  { An existing driver is reused; never reinstall or downgrade it. }
+  if PawnIOPresent() then
+  begin
+    Result := 'auto';
+    Log('Existing PawnIO registration or DLL detected; no driver installation.');
     exit;
   end;
 #ifdef IncludePawnIO
-  if not WizardIsTaskSelected('pawnio') then exit;
-  if FileExists(ExpandConstant('{autopf}\PawnIO\PawnIOLib.dll')) or
-    RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\PawnIO') then exit;
-  ExtractTemporaryFile('PawnIO_setup.exe');
-  FileName := ExpandConstant('{tmp}\PawnIO_setup.exe');
-  if CompareText(GetSHA256OfFile(FileName), '{#PawnHash}') <> 0 then
+  if not PawnIOChosen() then
   begin
-    SuppressibleMsgBox('PawnIO installer failed SHA256 verification. Driver installation skipped.', mbError, MB_OK, IDOK);
+    Log('Optional PawnIO installation not selected.');
     exit;
   end;
-  if not Exec(FileName, '-install -silent', ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, Code) then exit;
+  try
+    ExtractTemporaryFile('PawnIO_setup.exe');
+    FileName := ExpandConstant('{tmp}\PawnIO_setup.exe');
+    if CompareText(GetSHA256OfFile(FileName), '{#PawnHash}') <> 0 then
+    begin
+      SuppressibleMsgBox('PawnIO installer failed SHA256 verification. Driver installation skipped.', mbError, MB_OK, IDOK);
+      exit;
+    end;
+  except
+    Log('Optional PawnIO staging/verification failed: ' + GetExceptionMessage);
+    SuppressibleMsgBox('Optional PawnIO installer unavailable. Core telemetry will continue.', mbInformation, MB_OK, IDOK);
+    exit;
+  end;
+  { Recheck after extraction and validation, immediately before launching. }
+  if PawnIOPresent() then
+  begin
+    Result := 'auto';
+    Log('PawnIO appeared during setup; existing driver retained.');
+    exit;
+  end;
+  WizardForm.StatusLabel.Caption := 'Installing optional official PawnIO driver...';
+  if not Exec(FileName, '-install -silent', ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, Code) then
+  begin
+    SuppressibleMsgBox('PawnIO could not start. Core telemetry will continue.', mbInformation, MB_OK, IDOK);
+    exit;
+  end;
   if Code = 3010 then PawnRestart := True;
-  if (Code <> 0) and (Code <> 3010) then
-    SuppressibleMsgBox('Optional PawnIO installation not confirmed. Core sensor service will continue.', mbInformation, MB_OK, IDOK);
+  if PawnRestart or ((Code = 0) and FileExists(ExpandConstant('{autopf}\PawnIO\PawnIOLib.dll'))) then
+  begin
+    PawnEnable := True;
+    Result := 'auto';
+    Log('Optional PawnIO install confirmed (or reboot required).');
+    exit;
+  end;
+  Log('PawnIO optional installation not confirmed; exit code ' + IntToStr(Code));
+  SuppressibleMsgBox('PawnIO installation was not confirmed. Core telemetry will continue; CPU temperature may be unavailable.', mbInformation, MB_OK, IDOK);
 #endif
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
-var Code: Integer; CpuMode: String;
+var Code: Integer; CpuMode, PawnArgs: String;
 begin
   if CurStep = ssPostInstall then
   begin
     CpuMode := PawnMode();
+    PawnArgs := '';
+    if PawnEnable then PawnArgs := ' -EnablePawnIO';
     WizardForm.StatusLabel.Caption := 'Installing the shared PC Stats sensor service...';
-    if not Manager(ExpandConstant('{app}\setup\Manage-Install.ps1'), '-Mode Install -CpuMode ' + CpuMode + ServiceParams() + NameParams(), Code) or (Code <> 0) then
+    if not Manager(ExpandConstant('{app}\setup\Manage-Install.ps1'), '-Mode Install -CpuMode ' + CpuMode + ServiceParams() + NameParams() + PawnArgs, Code) or (Code <> 0) then
       RaiseException('Sensor service setup failed. Previous registration was preserved or restored where possible. ' + ManagerDetail);
   end;
 end;
